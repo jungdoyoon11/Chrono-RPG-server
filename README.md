@@ -1,0 +1,175 @@
+# 크로노 RPG 서버 v2
+
+《크로노 RPG》의 **멀티플레이 · 계정 · 클라우드 세이브** 서버입니다.
+외부 DB 없이 JSON 파일 하나로 동작하며, **Render 무료 Web Service**에 그대로 올릴 수 있습니다.
+
+```
+Node 18+ · 의존성: ws 1개 · 빌드 없음
+HTTP API + WebSocket(/ws) + (선택) 프론트엔드 정적 서빙
+```
+
+---
+
+## 1. 바로 실행
+
+```bash
+cd chrono-rpg-server
+npm install
+npm start
+# → http://localhost:3000/health
+```
+
+환경변수
+
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `PORT` | `3000` | Render가 자동 주입 |
+| `HOST` | `0.0.0.0` | 바인드 주소 |
+| `DATA_DIR` | `./data` | **DB(JSON) 저장 폴더** — Render Persistent Disk 경로를 넣으면 영속 |
+| `STATIC_DIR` | (자동 탐색) | 프론트엔드 폴더. 없으면 `../chrono-club-rpg` → `./public` → `./chrono-club-rpg` 순으로 자동 사용 |
+| `ADMIN_PW` | `admin1234!!` | 최초 실행 시 생성되는 관리자 비밀번호 변경용 |
+
+- DB 파일: `${DATA_DIR}/db.json` (임시 파일에 쓴 뒤 rename — 중간 저장 실패로 깨지지 않음)
+- 세션: 토큰 30일, 재시작해도 유지(DB에 저장)
+
+---
+
+## 2. Render 배포
+
+### 2-1. 서버만 올리기 (프론트는 GitHub Pages)
+
+1. 이 폴더를 GitHub 저장소에 푸시
+2. Render → **New → Web Service** → 저장소 선택
+3. 설정
+   - Runtime: **Node**
+   - Build Command: `npm install`
+   - Start Command: `npm start`
+   - Instance Type: **Free**
+4. (권장) **Disks → Add Disk** → Mount Path `/var/data` → 환경변수 `DATA_DIR=/var/data`
+   - 무료 플랜은 디스크가 없으면 재배포/재시작 시 `db.json`이 초기화됩니다.
+5. 배포 후 `https://<서비스>.onrender.com/health` 가 `{"ok":true,...}` 를 주면 성공
+6. 프론트의 `js/config.js` 에서 `SERVER_URL` 을 그 주소로 설정 (또는 `?server=` 파라미터)
+
+### 2-2. 서버가 프론트까지 서빙 (한 주소로 끝내기)
+
+`chrono-club-rpg` 폴더를 서버 폴더 안(`public/`)에 넣거나, 저장소 루트에 두 폴더를 나란히 두면
+`STATIC_DIR` 자동 탐색으로 `https://<서비스>.onrender.com/` 에서 게임이 바로 열립니다.
+이 경우 프론트의 `SERVER_URL` 은 비워 두어도 같은 오리진으로 자동 연결됩니다.
+
+```
+repo/
+├── chrono-rpg-server/   (이 폴더, Render Root Directory 로 지정)
+└── chrono-club-rpg/     (자동 탐색됨)
+```
+
+> Render 무료 플랜은 15분 미사용 시 슬립합니다. 첫 접속은 최대 30초 정도 걸릴 수 있고,
+> 프론트는 그동안 **"서버 연결 중..."** 을 표시한 뒤 연결되면 자동으로 온라인 모드로 전환합니다.
+> 연결에 실패하면 오프라인 싱글 플레이로 계속 동작합니다.
+
+---
+
+## 3. 기본 계정 / 비밀번호 규칙
+
+| 항목 | 값 |
+| --- | --- |
+| 기본 관리자 | **`admin` / `admin1234!!`** (최초 실행 시 자동 생성) |
+| 임시 비밀번호 규칙 | **`<아이디>1234!!`** (예: `minsu` → `minsu1234!!`) |
+| 저장 방식 | 비밀번호는 **SHA-256 해시**로만 저장. 클라이언트도 평문 대신 해시를 전송 |
+
+관리자는 GM 패널에서 유저 목록을 보고 **원클릭으로 `<아이디>1234!!` 리셋**하거나,
+직접 입력한 비밀번호로 초기화할 수 있습니다. 초기화 시 해당 유저의 기존 세션은 모두 폐기됩니다.
+
+```bash
+# 관리자 로그인
+curl -s -X POST https://<서버>/api/login -H 'Content-Type: application/json' \
+  -d '{"username":"admin","passwordHash":"<sha256(admin1234!!)>"}'
+
+# 비밀번호 초기화 (기본 규칙 사용)
+curl -s -X POST https://<서버>/api/admin/reset-password \
+  -H "Authorization: Bearer <TOKEN>" -H 'Content-Type: application/json' \
+  -d '{"username":"minsu"}'
+# → {"ok":true,"temp":true,"tempPassword":"minsu1234!!","revokedSessions":1}
+
+# 직접 지정
+curl -s -X POST https://<서버>/api/admin/reset-password \
+  -H "Authorization: Bearer <TOKEN>" -H 'Content-Type: application/json' \
+  -d '{"username":"minsu","newPassword":"NewPass123!"}'
+```
+
+---
+
+## 4. HTTP API
+
+모든 응답은 JSON. `Access-Control-Allow-Origin: *`.
+
+| Method | Path | 인증 | 설명 |
+| --- | --- | --- | --- |
+| GET | `/health` | — | `{ ok, version, uptime, users, rooms, players }` |
+| GET | `/api/status` | — | 방 목록 요약 + 유저 수 |
+| POST | `/api/register` | — | `{ username, passwordHash\|password, nickname }` → `{ token, user }` |
+| POST | `/api/login` | — | `{ username, passwordHash\|password }` → `{ token, user }` |
+| POST | `/api/logout` | Bearer | 세션 폐기 |
+| GET | `/api/me` | Bearer | 세션 확인 + 슬롯 요약 |
+| POST | `/api/save` | Bearer | `{ slot(0~2), data }` — 캐릭터 JSON 저장 (`data:null` 이면 삭제) |
+| GET | `/api/load?slot=N` | Bearer | 슬롯 1개 로드 · `?slot=all`/생략 시 3슬롯 전부 |
+| GET | `/api/admin/users` | Bearer(admin) | 전체 유저 + 슬롯·접속·방 상태 |
+| POST | `/api/admin/reset-password` | Bearer(admin) | `{ username, newPassword? }` — 생략 시 `<아이디>1234!!` |
+
+에러는 `{ ok:false, error:'code', msg:'사람이 읽는 메시지' }`.
+인증 실패 401 · 권한 403 · 중복 409 · 레이트리밋 429.
+
+---
+
+## 5. WebSocket `/ws` 프로토콜
+
+JSON 텍스트 메시지. 스냅샷 **20Hz**. 한 방 최대 **8명**.
+
+### 클라이언트 → 서버
+
+| `t` | 필드 | 설명 |
+| --- | --- | --- |
+| `auth` | `token?, name, level, jobId, weapon, weaponLv, weaponTr` | 접속 직후 1회 (토큰 없으면 게스트) |
+| `rooms` | — | 방 목록 요청 |
+| `create` | `mode:'hunt'\|'boss', name, zoneId, zoneName, bossId, bossName, bossMaxHp, max` | 방 만들기 (코드 자동 발급) |
+| `join` | `code` | 코드로 입장 |
+| `quick` | `zoneId?` | 빠른 입장 (빈 방 없으면 새로 생성) |
+| `leave` | — | 퇴장 |
+| `pos` | `x, y, dir, hp, hpMax, mp, mpMax, anim, dead` | 위치·상태 (클라 15Hz) |
+| `atk` | `dir, combo, x, y, dx, dy` | 공격 |
+| `sk` | `sid, icon, name, x, y, dx, dy` | 스킬 이펙트 |
+| `bossHit` | `dmg` | 보스 데미지 (서버가 HP 계산·브로드캐스트) |
+| `bossRespawn` | — | 보스 리셋 |
+| `mobHit` | `key, type, hp, maxHp, dmg, x, y` | 일반 몬스터 타격 (근사 동기화) |
+| `chat` | `text` (≤120자) | 채팅 |
+| `emoji` | `emoji` | 이모지 말풍선 |
+| `profile` | `name?, level?, jobId?, weapon?` | 프로필 갱신 |
+| `ping` | `ts` | 지연 측정 |
+
+### 서버 → 클라이언트
+
+`hello` · `authOk` · `rooms` · `joined`(방 상태+파티원+보스 HP) · `player` · `left` · `snap`(20Hz) ·
+`atk` · `sk` · `boss` · `bossReset` · `mob` · `chat` · `say`(시스템) · `em` · `host` · `pong` · `err` · `leftRoom`
+
+보스 HP는 **서버 권위**입니다. 각 클라이언트는 예측 데미지를 먼저 그리고 서버 값으로 수렴시킵니다.
+일반 몬스터는 각자 시뮬레이션하되 타격 이벤트를 방에 공유해 근처 동종 몬스터의 HP·피격 연출을 맞춥니다.
+
+---
+
+## 6. 검증
+
+```bash
+npm start                 # 또는 DATA_DIR=... PORT=... node server.js
+node test/smoke.js        # WS 방 생성/입장/스냅샷/보스HP/채팅/이모지/몬스터 프로토콜 19항목
+```
+
+프론트엔드 2클라이언트 E2E 결과는 `../verification/chrono-rpg-v2/` 참고.
+
+---
+
+## 7. 보안 / 운영 메모
+
+- 비밀번호는 SHA-256 해시만 저장하며 평문은 저장·로그에 남기지 않습니다.
+- 인증 시도는 IP당 분당 제한(회원가입 12 · 로그인 30), WS 메시지는 초당 160개로 제한합니다.
+- 관리자 API는 `role: 'admin'` 토큰만 허용하며, 자기 자신의 비밀번호는 이 경로로 바꿀 수 없습니다.
+- CORS는 `*` (게임 프론트를 어디에 두든 연결 가능) — 운영 시 origin 제한을 권장합니다.
+- 무료 플랜 + 디스크 없음이면 재시작 시 계정/세이브가 초기화됩니다. **Persistent Disk 사용을 권장**합니다.
