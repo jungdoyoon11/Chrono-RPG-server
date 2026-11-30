@@ -1,6 +1,6 @@
 {
   "name": "chrono-rpg-server",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "크로노 RPG v2 — 멀티플레이 · 계정 · 클라우드 세이브 서버 (Render 무료 Web Service)",
   "main": "server.js",
@@ -10,7 +10,10 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "smoke": "node test/smoke.js"
+    "smoke": "node test/smoke.js",
+    "test:sync": "node test/sync.js",
+    "test": "node test/all.js",
+    "test:all": "node test/all.js"
   },
   "dependencies": {
     "ws": "^8.18.0"

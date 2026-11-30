@@ -19,7 +19,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -33,7 +33,7 @@ const MIN_PLAYERS = 2;
 /* 원격 DB 동기화 (Google Apps Script 웹앱) */
 const DB_SYNC_URL = (process.env.DB_SYNC_URL || '').trim();
 const DB_SYNC_SECRET = process.env.DB_SYNC_SECRET || '';
-const DB_SYNC_TIMEOUT = Math.max(1000, parseInt(process.env.DB_SYNC_TIMEOUT, 10) || 12000);
+const DB_SYNC_TIMEOUT = Math.max(1000, parseInt(process.env.DB_SYNC_TIMEOUT, 10) || 12000); // 기본 12초 (GAS 콜드스타트 대응)
 const DB_SYNC_DEBOUNCE = Math.max(100, parseInt(process.env.DB_SYNC_DEBOUNCE, 10) || 1200);
 const DB_SYNC_MAX_RETRY = 4;
 
@@ -82,9 +82,13 @@ const sync = {
   lastSyncAt: null,    // ms
   lastSyncOk: null,    // true | false | null
   lastError: '',
-  loadSource: 'local',   // 'remote' | 'local'(원격 응답 없음 → 로컬 폴백)
-  initialSyncFailed: false // 기동 시 원격 load 실패 → 원격 덮어쓰기 금지(변경 이벤트 전까지)
+  loadSource: 'local',
+  initialSyncFailed: false, // 최초 원격 load 실패 → 기동/SIGTERM 자동 save 차단 (원격 데이터 보호)
+  recovering: null,         // 실패 후 변경 이벤트 시 원격 재로드 시도 Promise
+  touched: new Set(),       // 기동 후 실제 변경이 발생한 계정 (재병합 시 로컬 우선)
+  deleted: new Set()        // 기동 후 삭제된 계정 (재병합 시 부활 방지)
 };
+let remotePending = false;  // 실제 변경 이벤트가 있어야만 원격 동기화
 
 function loadLocalDb() {
   try {
@@ -104,7 +108,7 @@ function loadLocalDb() {
     }
   }
   ensureAdminAndSessions();
-  saveDb(true);
+  saveDb(true, { localOnly: true }); /* 기동 시 로컬 보정만 기록 — 원격 자동 save 없음 */
 }
 
 /* 기본 admin 보장 + 만료 세션 정리 (로컬/원격 DB 공통) */
@@ -135,8 +139,15 @@ function ensureAdminAndSessions() {
   });
 }
 
-function saveDb(immediate) {
+/* saveDb(immediate, opts)
+   - opts.localOnly : 세션 갱신·만료 정리 같은 비본질 변경 → 로컬 db.json 만 기록
+   - opts.user      : 실제로 바뀐 계정명 (원격 재병합 시 로컬 우선 보호) */
+function saveDb(immediate, opts) {
   dirty = true;
+  if (!opts || !opts.localOnly) {
+    remotePending = true;
+    if (opts && opts.user) sync.touched.add(String(opts.user));
+  }
   if (immediate) { flushDb(); return; }
   if (writeTimer) return;
   writeTimer = setTimeout(() => { writeTimer = null; flushDb(); }, 350);
@@ -160,7 +171,12 @@ function writeLocal() {
 /* 로컬 저장 + 원격 동기화 예약 */
 function flushDb() {
   writeLocal();
-  scheduleRemoteSync();
+  if (remotePending) {
+    remotePending = false;
+    /* 가드 상태에서 새 변경 이벤트가 오면 백오프 대기 대신 곧바로 재로드를 다시 시도 */
+    if (sync.initialSyncFailed && sync.timer && !sync.recovering) { clearTimeout(sync.timer); sync.timer = null; sync.failures = 0; }
+    scheduleRemoteSync();
+  }
 }
 
 /* ───────────── 원격 DB (Google Apps Script) ───────────── */
@@ -249,12 +265,14 @@ async function syncInit() {
     const localUsers = Object.keys(db.users).length;
     const merged = mergeRemoteDb(remote);
     db = merged.db;
-    /* ok:true 로 db(빈 users 포함)를 받았으면 정상 원격 초기화로 인정한다 */
+    /* {ok:true, db:{users:{}}} 처럼 빈 users 응답도 정상적인 원격 초기화로 인정 */
     sync.loadSource = 'remote';
     sync.initialSyncFailed = false;
     ensureAdminAndSessions();
-    /* 로컬만 있던 계정이 있거나 admin 보정이 있으면 원격에도 반영 */
-    sync.dirty = (remoteUsers === 0 && localUsers > 0) || merged.localOnly.length > 0 || !!dirty;
+    /* 로컬에만 있던 실제 계정이 있을 때만 원격에 반영 (admin 자동 생성 같은 기동 보정은 올리지 않음) */
+    const realLocalOnly = merged.localOnly.filter((k) => !(k === 'admin' && !(db.users.admin && db.users.admin.lastLogin)));
+    sync.dirty = realLocalOnly.length > 0;
+    void localUsers;
     dirty = true;
     writeLocal();
     sync.lastSyncAt = now();
@@ -268,15 +286,14 @@ async function syncInit() {
     sync.lastSyncOk = false;
     sync.lastError = syncErrText(e);
     sync.loadSource = 'local';
-    /* 원격에 계정이 있는데 일시 장애(타임아웃·5xx·파싱 실패)일 수 있으므로
-       로컬 DB 를 곧바로 원격에 덮어쓰지 않는다. 실제 변경 이벤트가 생길 때만 동기화한다. */
     sync.initialSyncFailed = true;
-    sync.dirty = false;
-    log('원격 DB 로드 실패 → 로컬 db.json 사용 (원격 덮어쓰기 보류, 다음 변경부터 동기화):', sync.lastError);
+    log('원격 DB 로드 실패 → 로컬 db.json 사용:', sync.lastError, '· initialSyncFailed 가드 ON (자동 원격 save 차단)');
   }
   sync.ready = true;
   if (!ok) {
-    /* 자동 push 없음 — initialSyncFailed 해제 없이 대기 */
+    /* 가드: 로컬(불완전할 수 있는) 데이터로 원격을 덮어쓰지 않는다.
+       실제 변경 이벤트가 생기면 원격을 다시 load·병합한 뒤에만 save 한다. */
+    sync.dirty = false;
   } else if (sync.dirty) {
     /* 원격 복원 직후 생긴 보정(admin 생성 · 로컬만 있는 계정)을 올린다 */
     scheduleRemoteSync(1500);
@@ -294,10 +311,67 @@ function scheduleRemoteSync(wait) {
   if (sync.timer.unref) sync.timer.unref();
 }
 
-function pushRemote() {
+/* 원격 재병합: 기동 후 로컬에서 실제로 바뀐 계정·로컬에만 있는 계정은 로컬 우선, 삭제된 계정은 제외 */
+function mergeRecover(remote) {
+  const users = Object.assign({}, remote.users);
+  Object.keys(db.users).forEach((k) => {
+    if (!remote.users[k] || sync.touched.has(k)) users[k] = db.users[k];
+  });
+  sync.deleted.forEach((k) => { delete users[k]; });
+  const sessions = Object.assign({}, remote.sessions || {}, db.sessions || {});
+  Object.keys(sessions).forEach((t) => { if (!sessions[t] || !users[sessions[t].username]) delete sessions[t]; });
+  const stats = Object.assign({ logins: 0, registers: 0, saves: 0 }, db.stats || {});
+  ['logins', 'registers', 'saves'].forEach((k) => {
+    stats[k] = Math.max(stats[k] || 0, (remote.stats && remote.stats[k]) || 0);
+  });
+  return { version: 2, users: users, sessions: sessions, stats: stats };
+}
+
+/* initialSyncFailed 상태에서 실제 변경이 생겼을 때: 원격을 다시 load → 병합 → 가드 해제 */
+function recoverInitialSync() {
+  if (!sync.initialSyncFailed) return Promise.resolve(true);
+  if (sync.recovering) return sync.recovering;
+  sync.recovering = syncRequest('load')
+    .then(function (data) {
+      if (data && data.ok === false) throw new Error(data.error || data.msg || 'remote_error');
+      const remote = normalizeRemoteDb(data);
+      if (!remote) throw new Error('invalid_db');
+      db = mergeRecover(remote);
+      ensureAdminAndSessions();
+      dirty = true; writeLocal();
+      sync.initialSyncFailed = false;
+      sync.loadSource = 'remote';
+      sync.lastSyncAt = now(); sync.lastSyncOk = true; sync.lastError = '';
+      log('원격 DB 재로드·병합 성공 → initialSyncFailed 가드 해제 (총', Object.keys(db.users).length, '명)');
+      return true;
+    })
+    .catch(function (e) {
+      sync.lastSyncAt = now(); sync.lastSyncOk = false; sync.lastError = syncErrText(e);
+      log('원격 DB 재로드 실패 — 원격 save 보류(가드 유지):', sync.lastError);
+      return false;
+    })
+    .then(function (ok) { sync.recovering = null; return ok; });
+  return sync.recovering;
+}
+
+function pushRemote(opts) {
   if (!sync.enabled || !sync.ready) return Promise.resolve(false);
   if (sync.inFlight) { sync.dirty = true; return sync.inFlight; }
   if (!sync.dirty) return Promise.resolve(true);
+  if (sync.initialSyncFailed) {
+    /* 가드: 원격을 먼저 재로드·병합하는 데 성공해야만 save */
+    return recoverInitialSync().then(function (ok) {
+      if (!ok) {
+        sync.failures++;
+        if (sync.failures <= DB_SYNC_MAX_RETRY && !(opts && opts.noRetry)) {
+          scheduleRemoteSync(Math.min(30000, 1500 * Math.pow(2, sync.failures)));
+        }
+        return false;
+      }
+      sync.failures = 0;
+      return pushRemote(opts);
+    });
+  }
   sync.dirty = false;
   const snapshot = db;
   sync.inFlight = syncRequest('save', { db: snapshot })
@@ -307,7 +381,6 @@ function pushRemote() {
       sync.lastSyncOk = true;
       sync.lastError = '';
       sync.failures = 0;
-      sync.initialSyncFailed = false;
       log('원격 DB 저장 완료 — 유저', Object.keys(snapshot.users).length, '명');
       return true;
     })
@@ -350,12 +423,46 @@ function publicUser(u, withChars) {
     const slots = [];
     for (let i = 0; i < 3; i++) {
       const c = u.chars && u.chars[i];
-      slots.push(c ? { name: c.name || '?', level: c.level || 1, jobId: c.jobId || 'apprentice', playtime: c.playtime || 0, updatedAt: (u.charUpdated && u.charUpdated[i]) || 0 } : null);
+      slots.push(c ? {
+        name: c.name || '?', level: c.level || 1, jobId: c.jobId || 'apprentice', playtime: c.playtime || 0,
+        updatedAt: (u.charUpdated && u.charUpdated[i]) || 0,
+        appearance: cleanAppearance(c.appearance), title: cleanTitle(c.titleInfo || null)
+      } : null);
     }
     out.slots = slots;
     out.slotCount = slots.filter(Boolean).length;
+    out.pendingGifts = (u.gifts && u.gifts.length) || 0;
   }
   return out;
+}
+
+/* ───────────── 외형 · 칭호 (멀티 동기화용 정화) ───────────── */
+const HEX_RE = /^#[0-9a-fA-F]{3,8}$/;
+const APP_KEYS = {
+  skin: 'color', hair: 'id', hairColor: 'color', eyes: 'id', eyeColor: 'color',
+  outfit: 'id', outfitColor: 'color', cape: 'id', capeColor: 'color', aura: 'id'
+};
+function cleanAppearance(a) {
+  if (!a || typeof a !== 'object') return null;
+  const out = {};
+  let n = 0;
+  Object.keys(APP_KEYS).forEach((k) => {
+    const v = a[k];
+    if (typeof v !== 'string') return;
+    if (APP_KEYS[k] === 'color') { if (HEX_RE.test(v) || v === 'job') { out[k] = v; n++; } }
+    else if (/^[a-z0-9_]{1,24}$/.test(v)) { out[k] = v; n++; }
+  });
+  return n ? out : null;
+}
+function cleanTitle(t) {
+  if (!t || typeof t !== 'object' || !t.id) return null;
+  return {
+    id: String(t.id).slice(0, 32),
+    name: String(t.name || '').replace(/[\u0000-\u001f<>]/g, '').slice(0, 16),
+    icon: String(t.icon || '').slice(0, 8),
+    color: HEX_RE.test(String(t.color || '')) ? String(t.color) : '#f5c451',
+    tier: String(t.tier || 'normal').slice(0, 12)
+  };
 }
 
 function authUser(req, body) {
@@ -366,7 +473,7 @@ function authUser(req, body) {
   if (!tok) return null;
   const s = db.sessions[tok];
   if (!s) return null;
-  if (now() - (s.at || 0) > SESSION_TTL) { delete db.sessions[tok]; saveDb(); return null; }
+  if (now() - (s.at || 0) > SESSION_TTL) { delete db.sessions[tok]; saveDb(false, { localOnly: true }); return null; }
   const u = db.users[s.username];
   if (!u) return null;
   return { token: tok, user: u, session: s };
@@ -376,7 +483,7 @@ function makeSession(user) {
   const t = token();
   db.sessions[t] = { username: user.username, role: user.role || 'user', at: now() };
   user.lastLogin = now();
-  saveDb();
+  saveDb(false, { user: user.username });
   return t;
 }
 
@@ -499,7 +606,8 @@ function playerInfo(p) {
     x: Math.round(p.x), y: Math.round(p.y), dir: p.dir,
     hp: Math.round(p.hp), hpMax: Math.round(p.hpMax),
     mp: Math.round(p.mp), mpMax: Math.round(p.mpMax),
-    anim: p.anim, dead: !!p.dead, host: !!p.host
+    anim: p.anim, dead: !!p.dead, host: !!p.host,
+    app: p.app || null, title: p.title || null
   };
 }
 
@@ -536,6 +644,51 @@ function leaveRoom(p, opts) {
   }
   if (!opts || !opts.silent) wsSend(p, { t: 'leftRoom' });
   broadcastRooms();
+}
+
+/* ───────────── GM: 공지 · 선물 · 강퇴 ───────────── */
+const ANNOUNCE_REPLAY_MS = 5 * 60 * 1000; // 접속 직후 최근 공지 재전송
+let lastAnnounce = null;
+function clientsOf(username) { return [...clients].filter((c) => c.user && c.user.username === username); }
+function broadcastAll(obj) { let n = 0; clients.forEach((c) => { if (c.ws && c.ws.readyState === 1) { wsSend(c, obj); n++; } }); return n; }
+function kickClients(username, reason) {
+  let n = 0;
+  clientsOf(username).forEach((c) => {
+    wsSend(c, { t: 'kicked', reason: reason || 'kick', msg: reason === 'deleted' ? '관리자에 의해 계정이 삭제되었습니다.' : '관리자에 의해 접속이 종료되었습니다.' });
+    try { leaveRoom(c, { silent: true }); } catch (e) { /* ignore */ }
+    c.user = null; c.guest = true;
+    setTimeout(() => { try { c.ws.close(4001, reason || 'kicked'); } catch (e) { /* ignore */ } }, 150);
+    n++;
+  });
+  return n;
+}
+function revokeSessions(username) {
+  let n = 0;
+  Object.keys(db.sessions).forEach((k) => { if (db.sessions[k] && db.sessions[k].username === username) { delete db.sessions[k]; n++; } });
+  return n;
+}
+const GIFT_CURRENCIES = ['gold', 'stones', 'shards', 'guildPoints'];
+function cleanGift(body) {
+  const g = { id: 'g' + now().toString(36) + crypto.randomBytes(3).toString('hex'), at: now() };
+  let any = false;
+  GIFT_CURRENCIES.forEach((k) => {
+    const v = Math.floor(Number(body[k]) || 0);
+    if (v > 0) { g[k] = clamp(v, 0, 1e13); any = true; }
+  });
+  if (body.items && typeof body.items === 'object') {
+    const items = {};
+    Object.keys(body.items).slice(0, 30).forEach((id) => {
+      const q = Math.floor(Number(body.items[id]) || 0);
+      if (/^[a-z0-9_]{1,32}$/.test(id) && q > 0) { items[id] = clamp(q, 1, 1e6); any = true; }
+    });
+    if (Object.keys(items).length) g.items = items;
+  }
+  if (Array.isArray(body.titles)) {
+    const ts = body.titles.map((x) => String(x)).filter((x) => /^[a-z0-9_]{1,32}$/.test(x)).slice(0, 40);
+    if (ts.length) { g.titles = ts; any = true; }
+  }
+  g.msg = String(body.msg || '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, 80);
+  return any ? g : null;
 }
 
 /* 스냅샷 20Hz */
@@ -576,8 +729,13 @@ function handleMessage(p, msg) {
       p.weaponLv = clamp(parseInt(msg.weaponLv, 10) || 0, 0, 99);
       p.weaponTr = clamp(parseInt(msg.weaponTr, 10) || 0, 0, 5);
       p.x = 950; p.y = 575; p.hp = 100; p.hpMax = 100; p.mp = 50; p.mpMax = 50; p.anim = 'idle';
+      p.guest = false;
+      p.app = cleanAppearance(msg.app);
+      p.title = cleanTitle(msg.title);
       wsSend(p, { t: 'authOk', id: p.id, user: publicUser(user), serverTime: now() });
       wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
+      if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
+      if (user.gifts && user.gifts.length) wsSend(p, { t: 'gift', count: user.gifts.length });
       log('WS 접속:', p.name, '(' + user.username + ')', p.id);
       return;
     }
@@ -590,8 +748,11 @@ function handleMessage(p, msg) {
     p.weaponLv = clamp(parseInt(msg.weaponLv, 10) || 0, 0, 99);
     p.weaponTr = 0;
     p.x = 950; p.y = 575; p.hp = 100; p.hpMax = 100; p.mp = 50; p.mpMax = 50; p.anim = 'idle';
+    p.app = cleanAppearance(msg.app);
+    p.title = cleanTitle(msg.title);
     wsSend(p, { t: 'authOk', id: p.id, guest: true, serverTime: now() });
     wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
+    if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
     return;
   }
 
@@ -780,6 +941,8 @@ function handleMessage(p, msg) {
     if (msg.weapon) p.weapon = String(msg.weapon).slice(0, 32);
     if (msg.weaponLv != null) p.weaponLv = clamp(parseInt(msg.weaponLv, 10) || 0, 0, 99);
     if (msg.weaponTr != null) p.weaponTr = clamp(parseInt(msg.weaponTr, 10) || 0, 0, 5);
+    if (msg.app !== undefined) p.app = cleanAppearance(msg.app);
+    if (msg.title !== undefined) p.title = cleanTitle(msg.title);
     if (p.room) roomBroadcast(p.room, { t: 'player', player: playerInfo(p) }, p.id);
     return;
   }
@@ -797,10 +960,12 @@ async function api(req, res, url) {
       users: Object.keys(db.users).length,
       rooms: rooms.size, players: clients.size, dataDir: DATA_DIR,
       syncEnabled: !!sync.enabled,
-      initialSyncFailed: !!sync.initialSyncFailed,
       lastSyncAt: sync.lastSyncAt ? new Date(sync.lastSyncAt).toISOString() : null,
       lastSyncOk: (sync.lastSyncOk === null ? null : !!sync.lastSyncOk),
-      syncSource: sync.loadSource
+      syncSource: sync.loadSource,
+      initialSyncFailed: !!sync.initialSyncFailed,
+      syncTimeout: DB_SYNC_TIMEOUT,
+      lastSyncError: sync.lastError || null
     });
   }
 
@@ -832,7 +997,7 @@ async function api(req, res, url) {
       createdAt: now(), lastLogin: 0, chars: { 0: null, 1: null, 2: null }, charUpdated: {}
     };
     db.stats.registers++;
-    saveDb();
+    saveDb(false, { user: username });
     const tok = makeSession(db.users[username]);
     log('회원가입:', username, '/', nickname);
     return send(res, 201, { ok: true, token: tok, user: publicUser(db.users[username], true) });
@@ -856,14 +1021,14 @@ async function api(req, res, url) {
   if (seg === '/api/logout' && req.method === 'POST') {
     const body = await readBody(req);
     const a = authUser(req, body);
-    if (a) { delete db.sessions[a.token]; saveDb(); }
+    if (a) { delete db.sessions[a.token]; saveDb(false, { user: a.user.username }); }
     return send(res, 200, { ok: true });
   }
 
   if (seg === '/api/me' && req.method === 'GET') {
     const a = authUser(req, null);
     if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
-    a.session.at = now(); saveDb();
+    a.session.at = now(); saveDb(false, { localOnly: true }); /* 세션 갱신은 로컬만 */
     return send(res, 200, { ok: true, user: publicUser(a.user, true) });
   }
 
@@ -881,7 +1046,7 @@ async function api(req, res, url) {
     a.user.charUpdated[slot] = now();
     if (a.user.nickname !== data.name && data.name) { /* 닉네임은 캐릭터 이름을 따라가지 않음 */ }
     db.stats.saves++;
-    saveDb();
+    saveDb(false, { user: a.user.username });
     return send(res, 200, { ok: true, slot: slot, savedAt: a.user.charUpdated[slot], size: data ? JSON.stringify(data).length : 0, deleted: data === null });
   }
 
@@ -948,12 +1113,99 @@ async function api(req, res, url) {
     Object.keys(db.sessions).forEach((k) => {
       if (db.sessions[k].username === username) { delete db.sessions[k]; revoked++; }
     });
-    saveDb(true);
+    saveDb(true, { user: username });
     log('비밀번호 초기화:', username, 'by', a.user.username, '/ 세션 폐기', revoked);
     return send(res, 200, {
       ok: true, username: username, revokedSessions: revoked, resetAt: target.passwordResetAt,
       temp: useDefault, tempPassword: useDefault ? tempPw : undefined
     });
+  }
+
+  /* ── 선물함 (유저) ── */
+  if (seg === '/api/gifts' && req.method === 'GET') {
+    const a = authUser(req, null);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    return send(res, 200, { ok: true, gifts: a.user.gifts || [] });
+  }
+  if (seg === '/api/gifts/claim' && req.method === 'POST') {
+    const body = await readBody(req);
+    const a = authUser(req, body);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    const list = a.user.gifts || [];
+    const want = Array.isArray(body.ids) ? body.ids.map(String) : null;
+    const claimed = list.filter((g) => !want || want.indexOf(g.id) >= 0);
+    a.user.gifts = list.filter((g) => claimed.indexOf(g) < 0);
+    if (claimed.length) saveDb(false, { user: a.user.username });
+    return send(res, 200, { ok: true, gifts: claimed, left: a.user.gifts.length });
+  }
+
+  /* ── 관리자 확장 (공지 · 선물 · 강퇴 · 삭제 · 동기화) ── */
+  const ADMIN_ROUTES = ['/api/admin/broadcast', '/api/admin/gift', '/api/admin/kick', '/api/admin/delete-user', '/api/admin/sync'];
+  if (ADMIN_ROUTES.indexOf(seg) >= 0) {
+    if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method_not_allowed', msg: 'POST 로 요청하세요.' });
+    const body = await readBody(req);
+    const a = authUser(req, body);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    if ((a.user.role || 'user') !== 'admin') return send(res, 403, { ok: false, error: 'forbidden', msg: '관리자만 접근할 수 있습니다.' });
+
+    if (seg === '/api/admin/broadcast') {
+      const text = String(body.text || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 200);
+      if (!text) return send(res, 400, { ok: false, error: 'empty', msg: '공지 내용을 입력하세요.' });
+      const mode = ['banner', 'toast', 'both'].indexOf(body.mode) >= 0 ? body.mode : 'both';
+      const duration = clamp(parseInt(body.duration, 10) || 8000, 2000, 60000);
+      lastAnnounce = { t: 'announce', text: text, mode: mode, duration: duration, from: a.user.nickname || a.user.username, at: now() };
+      const delivered = broadcastAll(lastAnnounce);
+      log('전체 공지:', text, '→', delivered, '명');
+      return send(res, 200, { ok: true, delivered: delivered, announce: lastAnnounce });
+    }
+
+    const username = String(body.username || '').trim();
+    if (seg === '/api/admin/gift') {
+      const target = db.users[username];
+      if (!target) return send(res, 404, { ok: false, error: 'no_user', msg: '해당 아이디가 없습니다.' });
+      const gift = cleanGift(body);
+      if (!gift) return send(res, 400, { ok: false, error: 'empty_gift', msg: '지급할 재화/아이템/칭호를 입력하세요.' });
+      gift.from = a.user.nickname || a.user.username;
+      if (!target.gifts) target.gifts = [];
+      target.gifts.push(gift);
+      if (target.gifts.length > 50) target.gifts = target.gifts.slice(-50);
+      saveDb(false, { user: username });
+      let live = 0;
+      clientsOf(username).forEach((c) => { wsSend(c, { t: 'gift', count: target.gifts.length, gift: gift }); live++; });
+      log('선물 지급:', username, JSON.stringify(gift), '실시간', live);
+      return send(res, 200, { ok: true, gift: gift, live: live, pending: target.gifts.length });
+    }
+
+    if (seg === '/api/admin/kick' || seg === '/api/admin/delete-user') {
+      const target = db.users[username];
+      if (!target) return send(res, 404, { ok: false, error: 'no_user', msg: '해당 아이디가 없습니다.' });
+      if (username === a.user.username) return send(res, 400, { ok: false, error: 'self', msg: '자기 자신은 강퇴/삭제할 수 없습니다.' });
+      if ((target.role || 'user') === 'admin' && seg === '/api/admin/delete-user') {
+        return send(res, 400, { ok: false, error: 'admin', msg: '관리자 계정은 삭제할 수 없습니다.' });
+      }
+      const del = seg === '/api/admin/delete-user';
+      const revoked = revokeSessions(username);
+      const kicked = kickClients(username, del ? 'deleted' : 'kick');
+      if (del) { delete db.users[username]; sync.deleted.add(username); sync.touched.delete(username); }
+      saveDb(true, del ? {} : { user: username });
+      log(del ? '계정 삭제:' : '강퇴:', username, 'by', a.user.username, '/ 세션', revoked, '/ 접속', kicked);
+      return send(res, 200, { ok: true, username: username, deleted: del, revokedSessions: revoked, kicked: kicked });
+    }
+
+    if (seg === '/api/admin/sync') {
+      if (!sync.enabled) return send(res, 400, { ok: false, error: 'sync_disabled', msg: 'DB_SYNC_URL 이 설정되지 않아 원격 동기화가 꺼져 있습니다.' });
+      writeLocal();
+      if (sync.inFlight) { try { await sync.inFlight; } catch (e) { /* ignore */ } }
+      sync.dirty = true;
+      const ok = await pushRemote({ noRetry: true });
+      log('관리자 수동 동기화:', ok ? '성공' : '실패', sync.lastError || '');
+      return send(res, ok ? 200 : 502, {
+        ok: !!ok, msg: ok ? '구글 시트에 즉시 동기화했습니다.' : ('동기화 실패: ' + (sync.lastError || 'unknown')),
+        lastSyncAt: sync.lastSyncAt ? new Date(sync.lastSyncAt).toISOString() : null,
+        lastSyncOk: sync.lastSyncOk, initialSyncFailed: !!sync.initialSyncFailed,
+        syncSource: sync.loadSource, users: Object.keys(db.users).length
+      });
+    }
   }
 
   /* ── 기타 API 404 ── */
@@ -1024,7 +1276,7 @@ h1{color:#f5c451;font-size:22px}code{background:#131b2b;padding:2px 6px;border-r
 프론트엔드(<code>chrono-club-rpg</code>)를 같은 서버에 두면 <code>/</code> 에서 게임이 열립니다.<br>
 현재 정적 파일 루트: <code>${ROOTS.join(', ') || '(없음)'}</code></p>
 <h3>API</h3>
-<p><code>GET /health</code> · <code>POST /api/register</code> · <code>POST /api/login</code> · <code>POST /api/save</code> · <code>GET /api/load</code> · <code>GET /api/admin/users</code> · <code>POST /api/admin/reset-password</code> · <code>WS /ws</code></p>
+<p><code>GET /health</code> · <code>POST /api/register</code> · <code>POST /api/login</code> · <code>POST /api/save</code> · <code>GET /api/load</code> · <code>GET /api/gifts</code> · <code>POST /api/gifts/claim</code> · <code>GET /api/admin/users</code> · <code>POST /api/admin/reset-password</code> · <code>POST /api/admin/broadcast</code> · <code>POST /api/admin/gift</code> · <code>POST /api/admin/kick</code> · <code>POST /api/admin/delete-user</code> · <code>POST /api/admin/sync</code> · <code>WS /ws</code></p>
 <h3>열린 방</h3><ul>${roomsList}</ul>
 <p style="color:#7d8aa8;font-size:12px">프론트에서 <code>SERVER_URL</code> 을 이 주소로 설정하면 연결됩니다.<br>
 기본 관리자: <code>admin / admin1234!!</code> · 임시 비밀번호 규칙: <code>&lt;아이디&gt;1234!!</code></p>
@@ -1108,7 +1360,7 @@ setInterval(() => {
     log('크로노 RPG 서버 v' + VERSION + ' 시작 → http://' + HOST + ':' + PORT);
     log('  DATA_DIR :', DATA_DIR);
     log('  static   :', ROOTS.length ? ROOTS.join(', ') : '(없음 — API 전용)');
-    log('  DB sync  :', sync.enabled ? ('on (source: ' + sync.loadSource + (sync.initialSyncFailed ? ' · 원격 load 실패, 자동 push 보류' : '') + ')') : 'off');
+    log('  DB sync  :', sync.enabled ? ('on (source: ' + sync.loadSource + ')') : 'off');
     log('  health   : GET /health · WS: /ws');
   });
 })();
@@ -1118,7 +1370,9 @@ async function shutdown(sig) {
   log('종료 신호:', sig);
   try { writeLocal(); } catch (e) { /* ignore */ }
   try {
-    if (sync.enabled && sync.ready) {
+    if (sync.enabled && sync.ready && sync.initialSyncFailed) {
+      log('initialSyncFailed 가드: 종료 시 원격 자동 save 를 건너뜁니다 (원격 데이터 보호).');
+    } else if (sync.enabled && sync.ready) {
       /* 진행 중 저장을 기다린 뒤, 남은 변경을 한 번 더 밀어준다 */
       const t0 = Date.now();
       const budget = Math.min(DB_SYNC_TIMEOUT, 4000);
