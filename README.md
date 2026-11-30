@@ -30,7 +30,7 @@ npm start
 | `ADMIN_PW` | `admin1234!!` | 최초 실행 시 생성되는 관리자 비밀번호 변경용 |
 | `DB_SYNC_URL` | (없음) | **원격 DB 백업 주소** — Google Apps Script 웹앱 `/exec` URL. 넣으면 무료 플랜 슬립/재배포에도 계정·세이브 유지 |
 | `DB_SYNC_SECRET` | (없음) | 원격 요청에 함께 보내는 공유 비밀키(선택). GAS 스크립트에서 같은 값 검사 권장 |
-| `DB_SYNC_TIMEOUT` | `8000` | 원격 응답 타임아웃(ms). 실패·타임아웃 시 로컬 `db.json` 으로 폴백 |
+| `DB_SYNC_TIMEOUT` | `12000` | 원격 응답 타임아웃(ms). GAS 콜드 스타트를 고려해 12초. 실패·타임아웃 시 로컬 `db.json` 으로 폴백 |
 | `DB_SYNC_DEBOUNCE` | `1200` | 변경 후 원격 저장까지 대기(ms) |
 
 - DB 파일: `${DATA_DIR}/db.json` (임시 파일에 쓴 뒤 rename — 중간 저장 실패로 깨지지 않음)
@@ -43,14 +43,18 @@ Render 무료 플랜은 디스크가 없어 재시작·슬립 복귀 시 `db.jso
 
 | 시점 | 동작 |
 | --- | --- |
-| 서버 시작 (`loadDb` 단계) | `POST {action:'load', secret}` → 원격 `db`(`users`·`sessions`·`stats`) 복원 후 기동. 8초 타임아웃·실패·비정상 JSON 이면 로컬 `db.json` 사용 |
+| 서버 시작 (`loadDb` 단계) | `POST {action:'load', secret}` → 원격 `db`(`users`·`sessions`·`stats`) 복원 후 기동. 12초 타임아웃·네트워크 오류·5xx·비정상 JSON 이면 **로컬 `db.json` 사용 + 원격 덮어쓰기 보류**(아래 참고) |
 | 회원가입·로그인·세이브·비번 초기화 등 | 로컬 저장 후 디바운스(기본 1.2초) → `POST {action:'save', secret, db}` (실패 시 지수 백오프로 최대 4회 재시도) |
 | 종료(SIGTERM/SIGINT) | 대기 중 변경을 즉시 원격에 flush |
-| `GET /health` | `syncEnabled`(bool) · `lastSyncAt`(ISO 시각 또는 null) · `lastSyncOk`(bool 또는 null) · `syncSource`(`remote`/`local`) |
+| `GET /health` | `syncEnabled`(bool) · `initialSyncFailed`(bool) · `lastSyncAt`(ISO 시각 또는 null) · `lastSyncOk`(bool 또는 null) · `syncSource`(`remote`/`local`) |
 
 - GAS 웹앱은 POST 후 302 리다이렉트로 결과를 돌려주므로 서버는 `redirect:'follow'` 로 추적하고,
   CORS 프리플라이트를 피하려고 `Content-Type: text/plain` 으로 보냅니다(응답은 `application/json`/`text/plain` 모두 허용).
-- 원격이 비었거나 로컬에만 있는 계정이 있으면 로컬 데이터를 유지하고 원격에 올립니다(데이터 손실 방지).
+- 원격이 정상 응답(`ok:true`)으로 **빈 DB**를 주면(예: `{ok:true, db:{users:{},sessions:{},stats:{}}}`) 첫 실행으로 보고
+  admin 등 로컬 데이터를 1.5초 뒤 원격에 올립니다.
+- 반대로 원격 load 가 **타임아웃·네트워크 오류·5xx·파싱 실패**면 원격에 계정이 있어도 응답을 못 받은 것일 수 있으므로
+  `initialSyncFailed=true` 로 두고 **자동 push 를 하지 않습니다**(로컬 빈 DB로 원격 계정을 덮어쓰지 않음).
+  이후 실제 변경(회원가입·로그인·세이브 등)이 발생하면 디바운스 저장이 시작되고, 저장에 성공하면 플래그가 해제됩니다.
 - GAS 스크립트 예시(스프레드시트/스크립트 속성에 JSON 보관):
 
 ```javascript
@@ -62,7 +66,9 @@ function doPost(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
   if (body.action === 'load') {
-    return ContentService.createTextOutput(props.getProperty('CHRONO_DB') || JSON.stringify({ users: {}, sessions: {}, stats: {} }))
+    var saved = props.getProperty('CHRONO_DB');
+    var db = saved ? JSON.parse(saved) : { users: {}, sessions: {}, stats: {} };
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, db: db }))
       .setMimeType(ContentService.MimeType.JSON);
   }
   if (body.action === 'save') {

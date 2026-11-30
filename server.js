@@ -33,7 +33,7 @@ const MIN_PLAYERS = 2;
 /* 원격 DB 동기화 (Google Apps Script 웹앱) */
 const DB_SYNC_URL = (process.env.DB_SYNC_URL || '').trim();
 const DB_SYNC_SECRET = process.env.DB_SYNC_SECRET || '';
-const DB_SYNC_TIMEOUT = Math.max(1000, parseInt(process.env.DB_SYNC_TIMEOUT, 10) || 8000);
+const DB_SYNC_TIMEOUT = Math.max(1000, parseInt(process.env.DB_SYNC_TIMEOUT, 10) || 12000);
 const DB_SYNC_DEBOUNCE = Math.max(100, parseInt(process.env.DB_SYNC_DEBOUNCE, 10) || 1200);
 const DB_SYNC_MAX_RETRY = 4;
 
@@ -82,7 +82,8 @@ const sync = {
   lastSyncAt: null,    // ms
   lastSyncOk: null,    // true | false | null
   lastError: '',
-  loadSource: 'local'
+  loadSource: 'local',   // 'remote' | 'local'(원격 응답 없음 → 로컬 폴백)
+  initialSyncFailed: false // 기동 시 원격 load 실패 → 원격 덮어쓰기 금지(변경 이벤트 전까지)
 };
 
 function loadLocalDb() {
@@ -248,7 +249,9 @@ async function syncInit() {
     const localUsers = Object.keys(db.users).length;
     const merged = mergeRemoteDb(remote);
     db = merged.db;
-    sync.loadSource = remoteUsers > 0 ? 'remote' : 'local';
+    /* ok:true 로 db(빈 users 포함)를 받았으면 정상 원격 초기화로 인정한다 */
+    sync.loadSource = 'remote';
+    sync.initialSyncFailed = false;
     ensureAdminAndSessions();
     /* 로컬만 있던 계정이 있거나 admin 보정이 있으면 원격에도 반영 */
     sync.dirty = (remoteUsers === 0 && localUsers > 0) || merged.localOnly.length > 0 || !!dirty;
@@ -265,13 +268,15 @@ async function syncInit() {
     sync.lastSyncOk = false;
     sync.lastError = syncErrText(e);
     sync.loadSource = 'local';
-    log('원격 DB 로드 실패 → 로컬 db.json 사용:', sync.lastError);
+    /* 원격에 계정이 있는데 일시 장애(타임아웃·5xx·파싱 실패)일 수 있으므로
+       로컬 DB 를 곧바로 원격에 덮어쓰지 않는다. 실제 변경 이벤트가 생길 때만 동기화한다. */
+    sync.initialSyncFailed = true;
+    sync.dirty = false;
+    log('원격 DB 로드 실패 → 로컬 db.json 사용 (원격 덮어쓰기 보류, 다음 변경부터 동기화):', sync.lastError);
   }
   sync.ready = true;
   if (!ok) {
-    /* 로컬 데이터를 원격에 올려 복구 시도 (실패해도 서버는 계속 동작) */
-    sync.dirty = true;
-    scheduleRemoteSync(4000);
+    /* 자동 push 없음 — initialSyncFailed 해제 없이 대기 */
   } else if (sync.dirty) {
     /* 원격 복원 직후 생긴 보정(admin 생성 · 로컬만 있는 계정)을 올린다 */
     scheduleRemoteSync(1500);
@@ -302,6 +307,7 @@ function pushRemote() {
       sync.lastSyncOk = true;
       sync.lastError = '';
       sync.failures = 0;
+      sync.initialSyncFailed = false;
       log('원격 DB 저장 완료 — 유저', Object.keys(snapshot.users).length, '명');
       return true;
     })
@@ -791,6 +797,7 @@ async function api(req, res, url) {
       users: Object.keys(db.users).length,
       rooms: rooms.size, players: clients.size, dataDir: DATA_DIR,
       syncEnabled: !!sync.enabled,
+      initialSyncFailed: !!sync.initialSyncFailed,
       lastSyncAt: sync.lastSyncAt ? new Date(sync.lastSyncAt).toISOString() : null,
       lastSyncOk: (sync.lastSyncOk === null ? null : !!sync.lastSyncOk),
       syncSource: sync.loadSource
@@ -1101,7 +1108,7 @@ setInterval(() => {
     log('크로노 RPG 서버 v' + VERSION + ' 시작 → http://' + HOST + ':' + PORT);
     log('  DATA_DIR :', DATA_DIR);
     log('  static   :', ROOTS.length ? ROOTS.join(', ') : '(없음 — API 전용)');
-    log('  DB sync  :', sync.enabled ? ('on (source: ' + sync.loadSource + ')') : 'off');
+    log('  DB sync  :', sync.enabled ? ('on (source: ' + sync.loadSource + (sync.initialSyncFailed ? ' · 원격 load 실패, 자동 push 보류' : '') + ')') : 'off');
     log('  health   : GET /health · WS: /ws');
   });
 })();
