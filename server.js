@@ -6,6 +6,9 @@
    · GET /health → 200 JSON
    · CORS '*'
    · JSON 파일 DB (DATA_DIR 환경변수로 Render 디스크 대응)
+   · 원격 DB 동기화 (DB_SYNC_URL → Google Apps Script 웹앱, 선택)
+     - 서버 시작 시 action:"load" 로 원격 DB 복원 (실패 시 로컬 db.json 폴백)
+     - 저장 시 디바운스 후 action:"save" 로 원격 백업 (무료 플랜 슬립/재배포 대비)
    · 계정 / 세이브 / 관리자 API + WebSocket 실시간 방(채널)
    ============================================================ */
 'use strict';
@@ -26,6 +29,13 @@ const SESSION_TTL = 1000 * 60 * 60 * 24 * 30; // 30일
 const MAX_PLAYERS = 8;
 const DEFAULT_ADMIN_PW = process.env.ADMIN_PW || 'admin1234!!';
 const MIN_PLAYERS = 2;
+
+/* 원격 DB 동기화 (Google Apps Script 웹앱) */
+const DB_SYNC_URL = (process.env.DB_SYNC_URL || '').trim();
+const DB_SYNC_SECRET = process.env.DB_SYNC_SECRET || '';
+const DB_SYNC_TIMEOUT = Math.max(1000, parseInt(process.env.DB_SYNC_TIMEOUT, 10) || 8000);
+const DB_SYNC_DEBOUNCE = Math.max(100, parseInt(process.env.DB_SYNC_DEBOUNCE, 10) || 1200);
+const DB_SYNC_MAX_RETRY = 4;
 
 /* ────────────────────────── 유틸 ────────────────────────── */
 const now = () => Date.now();
@@ -59,7 +69,23 @@ let db = {
 let writeTimer = null;
 let dirty = false;
 
-function loadDb() {
+/* 원격 동기화 상태 (/health 로 노출) */
+const sync = {
+  enabled: !!DB_SYNC_URL,
+  url: DB_SYNC_URL,
+  secret: DB_SYNC_SECRET,
+  ready: false,        // 최초 load 시도가 끝나기 전에는 원격 save 금지
+  timer: null,
+  inFlight: null,
+  dirty: false,        // 원격에 아직 반영되지 않은 변경 존재
+  failures: 0,
+  lastSyncAt: null,    // ms
+  lastSyncOk: null,    // true | false | null
+  lastError: '',
+  loadSource: 'local'
+};
+
+function loadLocalDb() {
   try {
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   } catch (e) { log('DATA_DIR 생성 실패:', e.message); }
@@ -76,6 +102,12 @@ function loadDb() {
       log('DB 파일이 손상되었거나 형식이 다릅니다. 새로 시작합니다.');
     }
   }
+  ensureAdminAndSessions();
+  saveDb(true);
+}
+
+/* 기본 admin 보장 + 만료 세션 정리 (로컬/원격 DB 공통) */
+function ensureAdminAndSessions() {
   /* 기본 admin 자동 초기화 (admin / admin1234!!) */
   if (!db.users.admin) {
     db.users.admin = {
@@ -100,7 +132,6 @@ function loadDb() {
   Object.keys(db.sessions).forEach((k) => {
     if (!db.sessions[k] || t - (db.sessions[k].at || 0) > SESSION_TTL) delete db.sessions[k];
   });
-  saveDb(true);
 }
 
 function saveDb(immediate) {
@@ -110,7 +141,8 @@ function saveDb(immediate) {
   writeTimer = setTimeout(() => { writeTimer = null; flushDb(); }, 350);
 }
 
-function flushDb() {
+/* 로컬 db.json 기록 */
+function writeLocal() {
   if (!dirty) return;
   dirty = false;
   const tmp = DB_FILE + '.tmp';
@@ -122,6 +154,175 @@ function flushDb() {
     log('DB 저장 실패:', e.message);
     dirty = true;
   }
+}
+
+/* 로컬 저장 + 원격 동기화 예약 */
+function flushDb() {
+  writeLocal();
+  scheduleRemoteSync();
+}
+
+/* ───────────── 원격 DB (Google Apps Script) ───────────── */
+/* GAS 웹앱은 POST 후 302 리다이렉트로 결과를 돌려주므로 redirect: 'follow' 로 추적한다.
+   CORS 프리플라이트를 피하려고 Content-Type 은 text/plain 으로 보낸다(GAS 권장). */
+async function syncRequest(action, extra) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* ignore */ } }, DB_SYNC_TIMEOUT);
+  try {
+    const payload = Object.assign({ action: action, secret: sync.secret }, extra || {});
+    const res = await fetch(sync.url, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8', 'Accept': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    /* 앞에 JSON 하이재킹 방지 접두어가 붙는 경우 방어 */
+    const body = String(text || '').replace(/^\uFEFF/, '').trim().replace(/^\)\]\}'\s*/, '');
+    if (!body) throw new Error('empty_response');
+    let data;
+    try { data = JSON.parse(body); } catch (e) { throw new Error('invalid_json'); }
+    if (data === null || typeof data !== 'object') throw new Error('invalid_json');
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* 원격에서 받은 db 정규화 ({action:'load'} 응답 또는 db 그대로) */
+function normalizeRemoteDb(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = (raw.db && typeof raw.db === 'object') ? raw.db : raw;
+  if (!src || typeof src !== 'object') return null;
+  if (!src.users || typeof src.users !== 'object' || Array.isArray(src.users)) return null;
+  return {
+    version: 2,
+    users: src.users,
+    sessions: (src.sessions && typeof src.sessions === 'object' && !Array.isArray(src.sessions)) ? src.sessions : {},
+    stats: Object.assign({ logins: 0, registers: 0, saves: 0, startedAt: now() }, src.stats || {})
+  };
+}
+
+function syncErrText(e) {
+  if (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR')) return 'timeout';
+  return (e && e.message) || 'remote_error';
+}
+
+/* 원격 복원 시 로컬만 있던 데이터(동기화 장애 중 가입 등)를 잃지 않도록 병합
+   - 같은 계정명은 원격 우선, 로컬에만 있는 계정/세션은 유지, 통계는 큰 값 유지 */
+function mergeRemoteDb(remote) {
+  const local = db;
+  const localUsers = local.users || {};
+  const users = Object.assign({}, localUsers);
+  Object.keys(remote.users).forEach((k) => { users[k] = remote.users[k]; });
+  const sessions = Object.assign({}, local.sessions || {}, remote.sessions || {});
+  const stats = Object.assign({ logins: 0, registers: 0, saves: 0 }, local.stats || {});
+  ['logins', 'registers', 'saves'].forEach((k) => {
+    stats[k] = Math.max(stats[k] || 0, (remote.stats && remote.stats[k]) || 0);
+  });
+  if (!stats.startedAt) stats.startedAt = (remote.stats && remote.stats.startedAt) || now();
+  const localOnly = Object.keys(localUsers).filter((k) => !remote.users[k]);
+  return { db: { version: 2, users: users, sessions: sessions, stats: stats }, localOnly: localOnly };
+}
+
+/* 서버 기동 전: 원격 DB → 없으면 로컬 db.json */
+async function syncInit() {
+  sync.ready = false;
+  if (!sync.enabled) {
+    sync.ready = true;
+    sync.loadSource = 'local';
+    log('원격 DB 동기화: 비활성 (DB_SYNC_URL 미설정)');
+    return;
+  }
+  log('원격 DB 동기화: 활성 →', sync.url, '· 타임아웃', DB_SYNC_TIMEOUT + 'ms');
+  let ok = false;
+  try {
+    const t0 = Date.now();
+    const data = await syncRequest('load');
+    if (data && data.ok === false) throw new Error(data.error || data.msg || 'remote_error');
+    const remote = normalizeRemoteDb(data);
+    if (!remote) throw new Error('invalid_db');
+    const remoteUsers = Object.keys(remote.users).length;
+    const localUsers = Object.keys(db.users).length;
+    const merged = mergeRemoteDb(remote);
+    db = merged.db;
+    sync.loadSource = remoteUsers > 0 ? 'remote' : 'local';
+    ensureAdminAndSessions();
+    /* 로컬만 있던 계정이 있거나 admin 보정이 있으면 원격에도 반영 */
+    sync.dirty = (remoteUsers === 0 && localUsers > 0) || merged.localOnly.length > 0 || !!dirty;
+    dirty = true;
+    writeLocal();
+    sync.lastSyncAt = now();
+    sync.lastSyncOk = true;
+    sync.lastError = '';
+    log('원격 DB 복원 완료 — 원격', remoteUsers, '명 · 로컬만', merged.localOnly.length,
+      '명 → 총', Object.keys(db.users).length, '명 ·', (Date.now() - t0) + 'ms');
+    ok = true;
+  } catch (e) {
+    sync.lastSyncAt = now();
+    sync.lastSyncOk = false;
+    sync.lastError = syncErrText(e);
+    sync.loadSource = 'local';
+    log('원격 DB 로드 실패 → 로컬 db.json 사용:', sync.lastError);
+  }
+  sync.ready = true;
+  if (!ok) {
+    /* 로컬 데이터를 원격에 올려 복구 시도 (실패해도 서버는 계속 동작) */
+    sync.dirty = true;
+    scheduleRemoteSync(4000);
+  } else if (sync.dirty) {
+    /* 원격 복원 직후 생긴 보정(admin 생성 · 로컬만 있는 계정)을 올린다 */
+    scheduleRemoteSync(1500);
+  }
+}
+
+/* 변경 발생 시 디바운스 후 원격 저장 */
+function scheduleRemoteSync(wait) {
+  if (!sync.enabled) return;
+  sync.dirty = true;
+  if (!sync.ready) return;
+  if (sync.timer) return;
+  const ms = (wait == null) ? DB_SYNC_DEBOUNCE : Math.max(0, wait);
+  sync.timer = setTimeout(function () { sync.timer = null; pushRemote(); }, ms);
+  if (sync.timer.unref) sync.timer.unref();
+}
+
+function pushRemote() {
+  if (!sync.enabled || !sync.ready) return Promise.resolve(false);
+  if (sync.inFlight) { sync.dirty = true; return sync.inFlight; }
+  if (!sync.dirty) return Promise.resolve(true);
+  sync.dirty = false;
+  const snapshot = db;
+  sync.inFlight = syncRequest('save', { db: snapshot })
+    .then(function (data) {
+      if (data && data.ok === false) throw new Error(data.error || data.msg || 'remote_error');
+      sync.lastSyncAt = now();
+      sync.lastSyncOk = true;
+      sync.lastError = '';
+      sync.failures = 0;
+      log('원격 DB 저장 완료 — 유저', Object.keys(snapshot.users).length, '명');
+      return true;
+    })
+    .catch(function (e) {
+      sync.lastSyncAt = now();
+      sync.lastSyncOk = false;
+      sync.lastError = syncErrText(e);
+      sync.failures++;
+      sync.dirty = true;
+      log('원격 DB 저장 실패(' + sync.failures + '):', sync.lastError);
+      if (sync.failures <= DB_SYNC_MAX_RETRY) {
+        scheduleRemoteSync(Math.min(30000, 1500 * Math.pow(2, sync.failures)));
+      }
+      return false;
+    })
+    .then(function (ok) {
+      sync.inFlight = null;
+      if (ok && sync.dirty) scheduleRemoteSync();
+      return ok;
+    });
+  return sync.inFlight;
 }
 
 /* 기본 임시 비밀번호 규칙: <아이디>1234!! */
@@ -588,7 +789,11 @@ async function api(req, res, url) {
       ok: true, status: 'ok', version: VERSION, service: 'chrono-rpg-server',
       uptime: Math.round(process.uptime()), time: now(),
       users: Object.keys(db.users).length,
-      rooms: rooms.size, players: clients.size, dataDir: DATA_DIR
+      rooms: rooms.size, players: clients.size, dataDir: DATA_DIR,
+      syncEnabled: !!sync.enabled,
+      lastSyncAt: sync.lastSyncAt ? new Date(sync.lastSyncAt).toISOString() : null,
+      lastSyncOk: (sync.lastSyncOk === null ? null : !!sync.lastSyncOk),
+      syncSource: sync.loadSource
     });
   }
 
@@ -823,7 +1028,7 @@ h1{color:#f5c451;font-size:22px}code{background:#131b2b;padding:2px 6px;border-r
 }
 
 /* ────────────────────────── 서버 시작 ────────────────────────── */
-loadDb();
+loadLocalDb();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
@@ -889,17 +1094,38 @@ setInterval(() => {
   });
 }, 30000).unref?.();
 
-server.listen(PORT, HOST, () => {
-  log('크로노 RPG 서버 v' + VERSION + ' 시작 → http://' + HOST + ':' + PORT);
-  log('  DATA_DIR :', DATA_DIR);
-  log('  static   :', ROOTS.length ? ROOTS.join(', ') : '(없음 — API 전용)');
-  log('  health   : GET /health · WS: /ws');
-});
+/* 원격 DB 복원(load) 이 끝난 뒤에 수신 시작 — 복원 전 저장으로 원격을 덮어쓰지 않도록 */
+(async function start() {
+  try { await syncInit(); } catch (e) { log('원격 DB 초기화 예외:', syncErrText(e)); }
+  server.listen(PORT, HOST, () => {
+    log('크로노 RPG 서버 v' + VERSION + ' 시작 → http://' + HOST + ':' + PORT);
+    log('  DATA_DIR :', DATA_DIR);
+    log('  static   :', ROOTS.length ? ROOTS.join(', ') : '(없음 — API 전용)');
+    log('  DB sync  :', sync.enabled ? ('on (source: ' + sync.loadSource + ')') : 'off');
+    log('  health   : GET /health · WS: /ws');
+  });
+})();
 
-/* 종료 시 DB flush */
-function shutdown(sig) {
+/* 종료 시 DB flush (로컬 + 원격) */
+async function shutdown(sig) {
   log('종료 신호:', sig);
-  try { flushDb(); } catch (e) { /* ignore */ }
+  try { writeLocal(); } catch (e) { /* ignore */ }
+  try {
+    if (sync.enabled && sync.ready) {
+      /* 진행 중 저장을 기다린 뒤, 남은 변경을 한 번 더 밀어준다 */
+      const t0 = Date.now();
+      const budget = Math.min(DB_SYNC_TIMEOUT, 4000);
+      for (let i = 0; i < 2; i++) {
+        if (!sync.dirty && !sync.inFlight) break;
+        const left = budget - (Date.now() - t0);
+        if (left <= 0) break;
+        await Promise.race([
+          pushRemote() || Promise.resolve(false),
+          new Promise(function (r) { setTimeout(r, left); })
+        ]);
+      }
+    }
+  } catch (e) { /* ignore */ }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref?.();
 }
