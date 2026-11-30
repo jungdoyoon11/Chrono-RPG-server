@@ -1,4 +1,25 @@
-# 크로노 RPG 서버 v2
+# 크로노 RPG 서버 v2.2.0 (v4)
+
+> v2.2.0: 실시간 PvP(결투장 방 `mode:'pvp'`, 서버 권위 판정), 클랜 검색/등록 API, PvP 전적·랭킹, 다이아 선물. 기존 DB·세이브 그대로 호환.
+
+### v2.2 API · WS 요약
+
+| 종류 | 내용 |
+| --- | --- |
+| WS `create`/`quick` | `mode:'pvp'` → 결투장 방(zoneId `arena`, 몬스터 없음) |
+| WS `pvpChallenge {target}` | 같은 결투장 방 상대에게 `pvpInvite` (15초 만료) · 결투장이 아니면 `err not_arena` |
+| WS `pvpAccept {inviteId}` / `pvpDecline` | `pvpStart {id,a,b,countdown:3000,duration:90000}` 방 전체 브로드캐스트 |
+| WS `pvpHit {duelId,kind:'atk'\|'sk',sid,pow,cd,range}` | 서버가 정화된 스탯·위치로 피해 계산 → `pvpHp {target,hp,dmg,knock,crit}` / 거부 `pvpReject {why: cooldown\|range\|...}`. 평타 300ms, 스킬 쿨다운은 첫 신고값(최소 1.5초) 고정, 사거리 +90px 허용 |
+| WS `pvpPotion {duelId,pct}` | 결투 HP 회복(최대 60%, 8초 쿨다운) |
+| WS `pvpEnd` | 항복. K.O.·90초 시간 종료(남은 HP 비율)·이탈(부전승)도 서버가 `pvpEnd {winner,reason}` 판정 후 `pvpRecord` 전송 |
+| `GET /api/pvp/rank` | PvP 랭킹(승수) |
+| `GET /api/guilds?q=` | 클랜 목록/검색(이름·태그 부분 일치, 대소문자 무시, NPC 4개 포함) |
+| `POST /api/guilds` | 클랜 등록/수정(로그인, 소유자만 수정, 이름·태그 중복 409) |
+| `POST /api/guilds/join` · `/leave` | 가입(이전 클랜 자동 탈퇴)/탈퇴 |
+| `/api/me` | `pvpWins`·`pvpLosses` 추가 |
+
+테스트: `npm run test:sync`(36) · `npm run smoke` · `npm run test:pvp`(PvP + 클랜 검색 48)
+
 
 《크로노 RPG》의 **멀티플레이 · 계정 · 클라우드 세이브** 서버입니다.
 외부 DB 없이 JSON 파일 하나로 동작하며, **Render 무료 Web Service**에 그대로 올릴 수 있습니다.

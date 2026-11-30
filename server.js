@@ -19,7 +19,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -64,7 +64,8 @@ let db = {
   version: 2,
   users: {},
   sessions: {},
-  stats: { logins: 0, registers: 0, saves: 0, startedAt: now() }
+  stats: { logins: 0, registers: 0, saves: 0, startedAt: now() },
+  guilds: {}
 };
 let writeTimer = null;
 let dirty = false;
@@ -102,6 +103,7 @@ function loadLocalDb() {
       db.users = db.users || {};
       db.sessions = db.sessions || {};
       db.stats = Object.assign({ logins: 0, registers: 0, saves: 0 }, db.stats || {});
+      db.guilds = (db.guilds && typeof db.guilds === 'object' && !Array.isArray(db.guilds)) ? db.guilds : {};
       log('DB 로드 완료 — 유저', Object.keys(db.users).length, '명');
     } else {
       log('DB 파일이 손상되었거나 형식이 다릅니다. 새로 시작합니다.');
@@ -218,7 +220,8 @@ function normalizeRemoteDb(raw) {
     version: 2,
     users: src.users,
     sessions: (src.sessions && typeof src.sessions === 'object' && !Array.isArray(src.sessions)) ? src.sessions : {},
-    stats: Object.assign({ logins: 0, registers: 0, saves: 0, startedAt: now() }, src.stats || {})
+    stats: Object.assign({ logins: 0, registers: 0, saves: 0, startedAt: now() }, src.stats || {}),
+    guilds: (src.guilds && typeof src.guilds === 'object' && !Array.isArray(src.guilds)) ? src.guilds : {}
   };
 }
 
@@ -241,7 +244,8 @@ function mergeRemoteDb(remote) {
   });
   if (!stats.startedAt) stats.startedAt = (remote.stats && remote.stats.startedAt) || now();
   const localOnly = Object.keys(localUsers).filter((k) => !remote.users[k]);
-  return { db: { version: 2, users: users, sessions: sessions, stats: stats }, localOnly: localOnly };
+  const guilds = Object.assign({}, local.guilds || {}, remote.guilds || {});
+  return { db: { version: 2, users: users, sessions: sessions, stats: stats, guilds: guilds }, localOnly: localOnly };
 }
 
 /* 서버 기동 전: 원격 DB → 없으면 로컬 db.json */
@@ -324,7 +328,8 @@ function mergeRecover(remote) {
   ['logins', 'registers', 'saves'].forEach((k) => {
     stats[k] = Math.max(stats[k] || 0, (remote.stats && remote.stats[k]) || 0);
   });
-  return { version: 2, users: users, sessions: sessions, stats: stats };
+  const guilds = Object.assign({}, remote.guilds || {}, db.guilds || {});
+  return { version: 2, users: users, sessions: sessions, stats: stats, guilds: guilds };
 }
 
 /* initialSyncFailed 상태에서 실제 변경이 생겼을 때: 원격을 다시 load → 병합 → 가드 해제 */
@@ -417,7 +422,9 @@ function publicUser(u, withChars) {
     nickname: u.nickname || u.username,
     role: u.role || 'user',
     createdAt: u.createdAt || 0,
-    lastLogin: u.lastLogin || 0
+    lastLogin: u.lastLogin || 0,
+    pvpWins: (u.pvp && u.pvp.wins) || 0,
+    pvpLosses: (u.pvp && u.pvp.losses) || 0
   };
   if (withChars) {
     const slots = [];
@@ -426,7 +433,8 @@ function publicUser(u, withChars) {
       slots.push(c ? {
         name: c.name || '?', level: c.level || 1, jobId: c.jobId || 'apprentice', playtime: c.playtime || 0,
         updatedAt: (u.charUpdated && u.charUpdated[i]) || 0,
-        appearance: cleanAppearance(c.appearance), title: cleanTitle(c.titleInfo || null)
+        appearance: cleanAppearance(c.appearance), title: cleanTitle(c.titleInfo || null),
+        titles: cleanTitles(c.titleList || null)
       } : null);
     }
     out.slots = slots;
@@ -462,6 +470,24 @@ function cleanTitle(t) {
     icon: String(t.icon || '').slice(0, 8),
     color: HEX_RE.test(String(t.color || '')) ? String(t.color) : '#f5c451',
     tier: String(t.tier || 'normal').slice(0, 12)
+  };
+}
+
+/* 칭호 최대 3개 (v2.2) */
+function cleanTitles(list) {
+  if (!Array.isArray(list)) return null;
+  const out = list.slice(0, 3).map(cleanTitle).filter(Boolean);
+  return out.length ? out : null;
+}
+/* PvP 스탯 (클라이언트 신고값 → 레벨 기반 상한으로 정화) */
+function cleanPvp(v, level) {
+  const lv = clamp(parseInt(level, 10) || 1, 1, 100);
+  const o = (v && typeof v === 'object') ? v : {};
+  return {
+    atk: clamp(Number(o.atk) || (20 + lv * 6), 1, 2500 + lv * 900),
+    def: clamp(Number(o.def) || (6 + lv * 2), 0, 1500 + lv * 120),
+    hpMax: clamp(Number(o.hpMax) || (150 + lv * 40), 50, 6000 + lv * 450),
+    crit: clamp(Number(o.crit) || 0.06, 0, 0.6)
   };
 }
 
@@ -576,7 +602,8 @@ function roomSummary(r) {
     bossMaxHp: boss ? boss.maxHp : null,
     bossDead: boss ? !!boss.dead : false,
     createdAt: r.createdAt,
-    locked: !!r.locked
+    locked: !!r.locked,
+    duels: r.duels ? r.duels.size : 0
   };
 }
 
@@ -607,7 +634,9 @@ function playerInfo(p) {
     hp: Math.round(p.hp), hpMax: Math.round(p.hpMax),
     mp: Math.round(p.mp), mpMax: Math.round(p.mpMax),
     anim: p.anim, dead: !!p.dead, host: !!p.host,
-    app: p.app || null, title: p.title || null
+    app: p.app || null, title: p.title || null, titles: p.titles || null,
+    pvpWins: p.pvpWins || 0, pvpLosses: p.pvpLosses || 0,
+    duel: p.duel ? p.duel.id : null
   };
 }
 
@@ -628,6 +657,7 @@ function broadcastRooms() {
 function leaveRoom(p, opts) {
   const r = p.room;
   if (!r) return;
+  if (p.duel) endDuel(p.duel, p.duel.a === p ? p.duel.b : p.duel.a, 'forfeit');
   r.players.delete(p.id);
   p.room = null;
   roomBroadcast(r, { t: 'left', id: p.id, name: p.name });
@@ -667,7 +697,7 @@ function revokeSessions(username) {
   Object.keys(db.sessions).forEach((k) => { if (db.sessions[k] && db.sessions[k].username === username) { delete db.sessions[k]; n++; } });
   return n;
 }
-const GIFT_CURRENCIES = ['gold', 'stones', 'shards', 'guildPoints'];
+const GIFT_CURRENCIES = ['gold', 'stones', 'shards', 'guildPoints', 'diamonds'];
 function cleanGift(body) {
   const g = { id: 'g' + now().toString(36) + crypto.randomBytes(3).toString('hex'), at: now() };
   let any = false;
@@ -706,6 +736,177 @@ function tickRooms() {
 }
 setInterval(tickRooms, 50).unref?.();
 
+/* ────────────────────────── PvP 결투 (서버 권위) ──────────────────────────
+   - 결투장(mode:'pvp') 방에서만 신청 가능 · 1:1
+   - HP · 쿨다운 · 사거리 · 승패를 서버가 판정, 결과는 계정 pvp.{wins,losses} 에 저장 */
+const PVP = {
+  HP_MULT: 2.0,          // 결투 HP = 신고 최대HP(정화) × 2
+  DMG_SCALE: 0.32,       // 피해 배율 (결투 시간이 너무 짧지 않도록)
+  COUNTDOWN: 3000,       // 시작 카운트다운(ms)
+  DURATION: 90000,       // 제한 시간(ms) — 초과 시 HP 비율 판정
+  INVITE_TTL: 15000,
+  ATK_CD: 300,           // 기본 공격 최소 간격(ms)
+  SKILL_MIN_CD: 1500,    // 스킬 최소 쿨다운(ms)
+  POTION_CD: 8000,       // 결투 중 포션 쿨다운(ms)
+  RANGE_TOL: 90          // 위치 보간 오차 허용(px)
+};
+let duelSeq = 0;
+function duelPublic(d) {
+  return {
+    id: d.id, state: d.state, startAt: d.startAt, endAt: d.endAt,
+    a: { id: d.a.id, name: d.a.name, hp: Math.round(d.hp.a), hpMax: Math.round(d.hpMax.a) },
+    b: { id: d.b.id, name: d.b.name, hp: Math.round(d.hp.b), hpMax: Math.round(d.hpMax.b) }
+  };
+}
+function duelSide(d, p) { return d.a === p ? 'a' : d.b === p ? 'b' : null; }
+function pvpDamage(att, def, pow, crit) {
+  const mit = clamp(def.def / (def.def + 220 + (def.level || 1) * 14), 0, 0.6);
+  const v = att.atk * clamp(pow, 0.2, 6) * (0.9 + Math.random() * 0.2) * (crit ? 1.6 : 1) * (1 - mit) * PVP.DMG_SCALE;
+  return Math.max(1, Math.round(v));
+}
+function endDuel(d, winner, reason) {
+  if (!d || d.state === 'ended') return;
+  d.state = 'ended';
+  clearTimeout(d.timer);
+  const loser = winner === d.a ? d.b : d.a;
+  [d.a, d.b].forEach((pl) => { if (pl.duel === d) pl.duel = null; });
+  const rec = (pl, win) => {
+    if (!pl || !pl.user || !db.users[pl.user.username]) return null;
+    const u = db.users[pl.user.username];
+    if (!u.pvp || typeof u.pvp !== 'object') u.pvp = { wins: 0, losses: 0 };
+    if (win) u.pvp.wins = (u.pvp.wins || 0) + 1; else u.pvp.losses = (u.pvp.losses || 0) + 1;
+    u.pvp.last = now();
+    pl.pvpWins = u.pvp.wins; pl.pvpLosses = u.pvp.losses;
+    saveDb(false, { user: u.username });
+    return { wins: u.pvp.wins, losses: u.pvp.losses };
+  };
+  const counted = reason !== 'cancel';
+  const wRec = counted ? rec(winner, true) : null;
+  const lRec = counted ? rec(loser, false) : null;
+  const out = {
+    t: 'pvpEnd', duelId: d.id, reason: reason,
+    winner: winner ? winner.id : null, winnerName: winner ? winner.name : '',
+    loser: loser ? loser.id : null, loserName: loser ? loser.name : '',
+    hp: { a: Math.round(d.hp.a), b: Math.round(d.hp.b) }
+  };
+  if (d.room) roomBroadcast(d.room, out);
+  if (winner && wRec) wsSend(winner, { t: 'pvpRecord', wins: wRec.wins, losses: wRec.losses });
+  if (loser && lRec) wsSend(loser, { t: 'pvpRecord', wins: lRec.wins, losses: lRec.losses });
+  if (d.room) { d.room.duels.delete(d.id); roomBroadcast(d.room, { t: 'roomInfo', room: roomState(d.room) }); }
+  log('PvP 종료:', d.id, (winner ? winner.name : '-'), '승', reason);
+}
+function duelTimeout(d) {
+  if (d.state !== 'active') return;
+  const ra = d.hp.a / d.hpMax.a, rb = d.hp.b / d.hpMax.b;
+  endDuel(d, ra >= rb ? d.a : d.b, 'timeout');
+}
+function handlePvp(p, type, msg) {
+  const r = p.room;
+  if (type === 'pvpChallenge') {
+    if (!r || r.mode !== 'pvp') { wsSend(p, { t: 'err', msg: '결투는 결투장 방에서만 신청할 수 있습니다.', code: 'not_arena' }); return true; }
+    const target = r.players.get(String(msg.target || ''));
+    if (!target || target === p) { wsSend(p, { t: 'err', msg: '결투 상대를 찾을 수 없습니다.', code: 'no_target' }); return true; }
+    if (p.duel || target.duel) { wsSend(p, { t: 'err', msg: '이미 결투 중인 플레이어입니다.', code: 'busy' }); return true; }
+    const inv = { id: 'i' + (++duelSeq).toString(36), from: p.id, to: target.id, at: now() };
+    p.pvpInvite = inv; target.pvpInvitedBy = inv;
+    wsSend(target, { t: 'pvpInvite', inviteId: inv.id, from: p.id, fromName: p.name, level: p.level });
+    wsSend(p, { t: 'pvpInviteSent', inviteId: inv.id, to: target.id, toName: target.name });
+    return true;
+  }
+  if (type === 'pvpDecline') {
+    const inv = p.pvpInvitedBy;
+    if (!inv || !r) return true;
+    const from = r.players.get(inv.from);
+    p.pvpInvitedBy = null;
+    if (from) { from.pvpInvite = null; wsSend(from, { t: 'pvpDeclined', by: p.id, byName: p.name }); }
+    return true;
+  }
+  if (type === 'pvpAccept') {
+    const inv = p.pvpInvitedBy;
+    if (!r || r.mode !== 'pvp' || !inv || (msg.inviteId && msg.inviteId !== inv.id)) { wsSend(p, { t: 'err', msg: '유효한 결투 신청이 없습니다.', code: 'no_invite' }); return true; }
+    if (now() - inv.at > PVP.INVITE_TTL) { p.pvpInvitedBy = null; wsSend(p, { t: 'err', msg: '결투 신청이 만료되었습니다.', code: 'expired' }); return true; }
+    const a = r.players.get(inv.from);
+    if (!a || a.duel || p.duel || !a.pvpInvite || a.pvpInvite.id !== inv.id) { p.pvpInvitedBy = null; wsSend(p, { t: 'err', msg: '상대가 결투할 수 없는 상태입니다.', code: 'busy' }); return true; }
+    a.pvpInvite = null; p.pvpInvitedBy = null;
+    const sa = cleanPvp(a.pvp, a.level), sb = cleanPvp(p.pvp, p.level);
+    const d = {
+      id: 'd' + (++duelSeq).toString(36) + now().toString(36).slice(-4), room: r, a: a, b: p, state: 'active',
+      stats: { a: Object.assign({ level: a.level }, sa), b: Object.assign({ level: p.level }, sb) },
+      hpMax: { a: sa.hpMax * PVP.HP_MULT, b: sb.hpMax * PVP.HP_MULT },
+      hp: { a: sa.hpMax * PVP.HP_MULT, b: sb.hpMax * PVP.HP_MULT },
+      lastAtk: { a: 0, b: 0 }, skillCd: { a: {}, b: {} }, potionAt: { a: 0, b: 0 },
+      startAt: now() + PVP.COUNTDOWN, endAt: now() + PVP.COUNTDOWN + PVP.DURATION
+    };
+    a.duel = d; p.duel = d;
+    r.duels.set(d.id, d);
+    d.timer = setTimeout(() => duelTimeout(d), PVP.COUNTDOWN + PVP.DURATION);
+    if (d.timer.unref) d.timer.unref();
+    roomBroadcast(r, Object.assign({ t: 'pvpStart', countdown: PVP.COUNTDOWN, duration: PVP.DURATION }, duelPublic(d)));
+    log('PvP 시작:', d.id, a.name, 'vs', p.name);
+    return true;
+  }
+  if (type === 'pvpHit') {
+    const d = p.duel;
+    if (!d || d.state !== 'active' || (msg.duelId && msg.duelId !== d.id)) return true;
+    const t = now();
+    if (t < d.startAt) return true;
+    const side = duelSide(d, p), other = side === 'a' ? 'b' : 'a';
+    const target = d[other];
+    const kind = msg.kind === 'sk' ? 'sk' : 'atk';
+    let pow = 1, range = 140;
+    if (kind === 'atk') {
+      if (t - d.lastAtk[side] < PVP.ATK_CD) { wsSend(p, { t: 'pvpReject', why: 'cooldown' }); return true; }
+      d.lastAtk[side] = t;
+      pow = clamp(Number(msg.pow) || 1, 0.5, 1.6);
+      range = clamp(Number(msg.range) || 140, 60, 420);
+    } else {
+      const sid = String(msg.sid || '').slice(0, 32);
+      if (!sid) return true;
+      const cds = d.skillCd[side];
+      const declared = clamp((Number(msg.cd) || 0) * 1000, PVP.SKILL_MIN_CD, 60000);
+      const prev = cds[sid];
+      if (prev && t - prev.at < prev.cd * 0.9) { wsSend(p, { t: 'pvpReject', why: 'cooldown', sid: sid }); return true; }
+      cds[sid] = { at: t, cd: prev ? prev.cd : declared }; /* 결투 중 첫 신고 쿨다운 고정 */
+      pow = clamp(Number(msg.pow) || 1, 0.3, 6);
+      range = clamp(Number(msg.range) || 260, 60, 560);
+    }
+    const dist = Math.hypot((p.x || 0) - (target.x || 0), (p.y || 0) - (target.y || 0));
+    if (dist > range + PVP.RANGE_TOL) { wsSend(p, { t: 'pvpReject', why: 'range', dist: Math.round(dist) }); return true; }
+    const att = d.stats[side], df = d.stats[other];
+    const crit = Math.random() < att.crit;
+    const dmg = pvpDamage(att, df, pow, crit);
+    d.hp[other] = Math.max(0, d.hp[other] - dmg);
+    const dir = (target.x || 0) >= (p.x || 0) ? 1 : -1;
+    roomBroadcast(r, {
+      t: 'pvpHp', duelId: d.id, by: p.id, target: target.id, dmg: dmg, crit: crit, kind: kind,
+      hp: Math.round(d.hp[other]), hpMax: Math.round(d.hpMax[other]),
+      knock: kind === 'sk' ? 90 : 36, kx: dir
+    });
+    if (d.hp[other] <= 0) endDuel(d, p, 'ko');
+    return true;
+  }
+  if (type === 'pvpPotion') {
+    const d = p.duel;
+    if (!d || d.state !== 'active') return true;
+    const t = now();
+    const side = duelSide(d, p);
+    if (t - d.potionAt[side] < PVP.POTION_CD) { wsSend(p, { t: 'pvpReject', why: 'potion_cd' }); return true; }
+    d.potionAt[side] = t;
+    const pct = clamp(Number(msg.pct) || 0.35, 0.1, 0.6);   /* 결투 중 회복량 상한 60% */
+    const heal = Math.round(d.hpMax[side] * pct);
+    d.hp[side] = Math.min(d.hpMax[side], d.hp[side] + heal);
+    roomBroadcast(r, { t: 'pvpHp', duelId: d.id, by: p.id, target: p.id, heal: heal, hp: Math.round(d.hp[side]), hpMax: Math.round(d.hpMax[side]) });
+    return true;
+  }
+  if (type === 'pvpEnd') {
+    const d = p.duel;
+    if (!d) return true;
+    endDuel(d, d.a === p ? d.b : d.a, 'surrender');
+    return true;
+  }
+  return false;
+}
+
 /* ────────────────────────── WebSocket 처리 ────────────────────────── */
 const MSG_LIMIT = 160; // 초당 메시지 상한
 
@@ -732,6 +933,10 @@ function handleMessage(p, msg) {
       p.guest = false;
       p.app = cleanAppearance(msg.app);
       p.title = cleanTitle(msg.title);
+      p.titles = cleanTitles(msg.titles);
+      p.pvp = cleanPvp(msg.pvp, p.level);
+      p.pvpWins = (user.pvp && user.pvp.wins) || 0;
+      p.pvpLosses = (user.pvp && user.pvp.losses) || 0;
       wsSend(p, { t: 'authOk', id: p.id, user: publicUser(user), serverTime: now() });
       wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
       if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
@@ -750,6 +955,8 @@ function handleMessage(p, msg) {
     p.x = 950; p.y = 575; p.hp = 100; p.hpMax = 100; p.mp = 50; p.mpMax = 50; p.anim = 'idle';
     p.app = cleanAppearance(msg.app);
     p.title = cleanTitle(msg.title);
+    p.titles = cleanTitles(msg.titles);
+    p.pvp = cleanPvp(msg.pvp, p.level);
     wsSend(p, { t: 'authOk', id: p.id, guest: true, serverTime: now() });
     wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
     if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
@@ -778,13 +985,13 @@ function handleMessage(p, msg) {
 
   if (type === 'create') {
     if (p.room) leaveRoom(p, { silent: true });
-    const mode = msg.mode === 'boss' ? 'boss' : 'hunt';
+    const mode = msg.mode === 'boss' ? 'boss' : msg.mode === 'pvp' ? 'pvp' : 'hunt';
     const r = {
       code: newCode(),
       name: String(msg.name || (p.name + '의 방')).slice(0, 24) || '방',
       mode: mode,
-      zoneId: mode === 'hunt' ? String(msg.zoneId || 'slime').slice(0, 24) : null,
-      zoneName: mode === 'hunt' ? String(msg.zoneName || msg.zoneId || '사냥터').slice(0, 24) : null,
+      zoneId: mode === 'hunt' ? String(msg.zoneId || 'slime').slice(0, 24) : mode === 'pvp' ? 'arena' : null,
+      zoneName: mode === 'hunt' ? String(msg.zoneName || msg.zoneId || '사냥터').slice(0, 24) : mode === 'pvp' ? '시간의 결투장' : null,
       bossId: mode === 'boss' ? String(msg.bossId || 'slimeking').slice(0, 24) : null,
       bossName: mode === 'boss' ? String(msg.bossName || msg.bossId || '보스').slice(0, 24) : null,
       max: clamp(parseInt(msg.max, 10) || MAX_PLAYERS, MIN_PLAYERS, MAX_PLAYERS),
@@ -793,6 +1000,7 @@ function handleMessage(p, msg) {
       boss: null,
       mobs: {},
       chat: [],
+      duels: new Map(),
       createdAt: now()
     };
     if (mode === 'boss') {
@@ -826,10 +1034,11 @@ function handleMessage(p, msg) {
 
   if (type === 'quick') {
     let r = null;
-    const mode = msg.mode === 'boss' ? 'boss' : null;
+    const mode = msg.mode === 'boss' ? 'boss' : msg.mode === 'pvp' ? 'pvp' : null;
     for (const cand of rooms.values()) {
-      if (cand.players.size < cand.max && (!mode || cand.mode === mode)) { r = cand; break; }
+      if (cand.players.size < cand.max && (!mode || cand.mode === mode) && (mode === 'pvp' || cand.mode !== 'pvp')) { r = cand; break; }
     }
+    if (!r && mode === 'pvp') { handleMessage(p, { t: 'create', mode: 'pvp', name: '시간의 결투장', max: 8 }); return; }
     if (!r) {
       /* 빈 방이 없으면 사냥터 방을 새로 만든다 */
       const fake = { t: 'create', mode: 'hunt', zoneId: msg.zoneId || 'slime', zoneName: msg.zoneName || '슬라임 초원' };
@@ -841,6 +1050,8 @@ function handleMessage(p, msg) {
   }
 
   if (type === 'leave') { leaveRoom(p); return; }
+
+  if (type.indexOf('pvp') === 0) { handlePvp(p, type, msg); return; }
 
   if (type === 'atk') {
     const r = p.room;
@@ -943,9 +1154,46 @@ function handleMessage(p, msg) {
     if (msg.weaponTr != null) p.weaponTr = clamp(parseInt(msg.weaponTr, 10) || 0, 0, 5);
     if (msg.app !== undefined) p.app = cleanAppearance(msg.app);
     if (msg.title !== undefined) p.title = cleanTitle(msg.title);
+    if (msg.titles !== undefined) p.titles = cleanTitles(msg.titles);
+    if (msg.pvp !== undefined) p.pvp = cleanPvp(msg.pvp, p.level);
     if (p.room) roomBroadcast(p.room, { t: 'player', player: playerInfo(p) }, p.id);
     return;
   }
+}
+
+/* ────────────────────────── 길드(클랜) 레지스트리 ────────────────────────── */
+const NPC_GUILDS = [
+  { id: 'npc_steel', name: '강철 몽둥이단', tag: 'STEEL', emblem: '🛡️', level: 5, members: 4, desc: '몽둥이는 강철처럼. 두드리고, 또 두드린다.', npc: true },
+  { id: 'npc_moon', name: '달빛 사냥꾼', tag: 'MOON', emblem: '🌙', level: 3, members: 3, desc: '달이 뜨면 사냥을 시작한다. 낮에는 잔다.', npc: true },
+  { id: 'npc_slime', name: '느긋한 슬라임', tag: 'SLIME', emblem: '🟢', level: 1, members: 2, desc: '우리는 싸우지 않는다. 우리는 젤리를 먹는다.', npc: true },
+  { id: 'npc_chrono', name: '크로노 감시자', tag: 'CHRN', emblem: '⏳', level: 9, members: 3, desc: '시간은 흐르고, 우리는 본다. 주로 야근을.', npc: true }
+];
+const GUILD_NAME_RE = /^[\s\S]{2,14}$/;
+const GUILD_TAG_RE = /^[A-Za-z0-9가-힣]{2,5}$/;
+function cleanGuild(b) {
+  if (!b || typeof b !== 'object') return null;
+  const id = String(b.id || '').trim();
+  const name = String(b.name || '').replace(/[\u0000-\u001f<>]/g, '').trim();
+  const tag = String(b.tag || '').trim();
+  if (!/^g_[a-z0-9]{3,20}$/.test(id) || !GUILD_NAME_RE.test(name) || (tag && !GUILD_TAG_RE.test(tag))) return null;
+  return {
+    id: id, name: name, tag: tag.toUpperCase(),
+    emblem: String(b.emblem || '🪵').slice(0, 4),
+    desc: String(b.desc || '').replace(/[\u0000-\u001f<>]/g, ' ').slice(0, 60),
+    level: clamp(parseInt(b.level, 10) || 1, 1, 10),
+    xp: clamp(parseInt(b.xp, 10) || 0, 0, 1e7)
+  };
+}
+function guildPublic(g) {
+  return {
+    id: g.id, name: g.name, tag: g.tag || '', emblem: g.emblem || '🪵', desc: g.desc || '',
+    level: g.level || 1, xp: g.xp || 0, members: Object.keys(g.members || {}).length,
+    owner: g.owner || '', npc: false
+  };
+}
+function guildList() {
+  const user = Object.keys(db.guilds || {}).map((k) => guildPublic(db.guilds[k]));
+  return NPC_GUILDS.map((g) => Object.assign({}, g)).concat(user).sort((a, b) => (b.level - a.level) || (b.members - a.members));
 }
 
 /* ────────────────────────── HTTP 라우터 ────────────────────────── */
@@ -1073,6 +1321,63 @@ async function api(req, res, url) {
     });
   }
 
+  /* ── PvP 랭킹 ── */
+  if (seg === '/api/pvp/rank' && req.method === 'GET') {
+    const list = Object.values(db.users)
+      .filter((u) => u.pvp && ((u.pvp.wins || 0) + (u.pvp.losses || 0)) > 0)
+      .map((u) => ({ username: u.username, nickname: u.nickname || u.username, wins: u.pvp.wins || 0, losses: u.pvp.losses || 0 }))
+      .sort((a, b) => (b.wins - a.wins) || (a.losses - b.losses))
+      .slice(0, 20);
+    return send(res, 200, { ok: true, rank: list });
+  }
+
+  /* ── 길드(클랜) 검색 · 등록 · 가입 ── */
+  if (seg === '/api/guilds' && req.method === 'GET') {
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 20);
+    const all = guildList();
+    const hit = q ? all.filter((g) => g.name.toLowerCase().indexOf(q) >= 0 || (g.tag || '').toLowerCase().indexOf(q) >= 0) : all;
+    return send(res, 200, { ok: true, q: q, total: all.length, guilds: hit.slice(0, 30) });
+  }
+  if (seg === '/api/guilds' && req.method === 'POST') {
+    const body = await readBody(req);
+    const a = authUser(req, body);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    const g = cleanGuild(body);
+    if (!g) return send(res, 400, { ok: false, error: 'bad_guild', msg: '길드 이름(2~14자)·태그(2~5자, 영문/숫자/한글)를 확인하세요.' });
+    const prev = db.guilds[g.id];
+    if (prev && prev.owner && prev.owner !== a.user.username && a.user.role !== 'admin') return send(res, 403, { ok: false, error: 'forbidden', msg: '길드 소유자만 수정할 수 있습니다.' });
+    const dup = guildList().find((x) => x.id !== g.id && (x.name.toLowerCase() === g.name.toLowerCase() || (g.tag && (x.tag || '').toLowerCase() === g.tag.toLowerCase())));
+    if (dup) return send(res, 409, { ok: false, error: 'duplicate', msg: dup.name.toLowerCase() === g.name.toLowerCase() ? '이미 있는 길드 이름입니다.' : '이미 사용 중인 태그입니다.' });
+    const members = (prev && prev.members) || {};
+    members[a.user.username] = members[a.user.username] || now();
+    db.guilds[g.id] = Object.assign({}, prev || {}, g, { owner: (prev && prev.owner) || a.user.username, members: members, updatedAt: now(), createdAt: (prev && prev.createdAt) || now() });
+    saveDb(false, { user: a.user.username });
+    return send(res, 200, { ok: true, guild: guildPublic(db.guilds[g.id]) });
+  }
+  if ((seg === '/api/guilds/join' || seg === '/api/guilds/leave') && req.method === 'POST') {
+    const body = await readBody(req);
+    const a = authUser(req, body);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    const uname = a.user.username;
+    Object.keys(db.guilds).forEach((id) => { const g = db.guilds[id]; if (g && g.members && g.members[uname]) delete g.members[uname]; });
+    if (seg === '/api/guilds/join') {
+      const id = String(body.id || '').slice(0, 40);
+      const g = db.guilds[id];
+      if (!g) {
+        const npc = NPC_GUILDS.find((x) => x.id === id);
+        if (!npc) return send(res, 404, { ok: false, error: 'no_guild', msg: '존재하지 않는 길드입니다.' });
+        saveDb(false, { user: uname });
+        return send(res, 200, { ok: true, guild: Object.assign({}, npc) });
+      }
+      if (!g.members) g.members = {};
+      g.members[uname] = now();
+      saveDb(false, { user: uname });
+      return send(res, 200, { ok: true, guild: guildPublic(g) });
+    }
+    saveDb(false, { user: uname });
+    return send(res, 200, { ok: true });
+  }
+
   /* ── 관리자 ── */
   if (seg === '/api/admin/users' && (req.method === 'GET' || req.method === 'POST')) {
     const body = req.method === 'POST' ? await readBody(req) : {};
@@ -1186,7 +1491,7 @@ async function api(req, res, url) {
       const del = seg === '/api/admin/delete-user';
       const revoked = revokeSessions(username);
       const kicked = kickClients(username, del ? 'deleted' : 'kick');
-      if (del) { delete db.users[username]; sync.deleted.add(username); sync.touched.delete(username); }
+      if (del) { delete db.users[username]; sync.deleted.add(username); sync.touched.delete(username); if (db.guilds) Object.keys(db.guilds).forEach(function (gid) { var g = db.guilds[gid]; if (g && g.members && g.members[username]) delete g.members[username]; }); }
       saveDb(true, del ? {} : { user: username });
       log(del ? '계정 삭제:' : '강퇴:', username, 'by', a.user.username, '/ 세션', revoked, '/ 접속', kicked);
       return send(res, 200, { ok: true, username: username, deleted: del, revokedSessions: revoked, kicked: kicked });
