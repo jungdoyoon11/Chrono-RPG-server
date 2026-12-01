@@ -51,7 +51,7 @@ function client(token, name, level, pvp) {
 
   console.log('\n[0] 버전 · 구 세이브 호환');
   const h = await (await fetch(BASE + '/health')).json();
-  ok(h.version === '2.2.0', '/health version 2.2.0', h.version);
+  ok(h.version === '2.3.0', '/health version 2.3.0', h.version);
   ok('initialSyncFailed' in h && h.syncTimeout === 12000, '/health 기존 필드(initialSyncFailed·syncTimeout 12000) 유지');
   /* 구 계정 로그인 (해시는 클라이언트 sha256 → 서버 저장 방식과 무관하게 register/login 으로 확인) */
   const regA = await api('/api/register', { username: 'duelA', passwordHash: sha('pw1234'), nickname: '결투A' });

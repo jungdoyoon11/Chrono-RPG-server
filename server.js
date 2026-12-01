@@ -10,6 +10,9 @@
      - 서버 시작 시 action:"load" 로 원격 DB 복원 (실패 시 로컬 db.json 폴백)
      - 저장 시 디바운스 후 action:"save" 로 원격 백업 (무료 플랜 슬립/재배포 대비)
    · 계정 / 세이브 / 관리자 API + WebSocket 실시간 방(채널)
+   · v2.3.0: 유저 파티(초대/수락/거절/탈퇴/강퇴 · 파티 HUD · 사냥/보스 협력 보너스)
+             비밀번호 변경 API(/api/auth/change-password · 토큰 재발급 · 즉시 원격 동기화)
+             길드별 실제 가입 멤버 목록(/api/guilds?id= · /api/guilds/members)
    ============================================================ */
 'use strict';
 
@@ -19,7 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -29,6 +32,7 @@ const SESSION_TTL = 1000 * 60 * 60 * 24 * 30; // 30일
 const MAX_PLAYERS = 8;
 const DEFAULT_ADMIN_PW = process.env.ADMIN_PW || 'admin1234!!';
 const MIN_PLAYERS = 2;
+const MAX_WS_LEVEL = 9999; // v2.3 레벨 상한 해제(초월) — PvP 스탯 정화(cleanPvp)는 기존대로 Lv.100 기준
 
 /* 원격 DB 동기화 (Google Apps Script 웹앱) */
 const DB_SYNC_URL = (process.env.DB_SYNC_URL || '').trim();
@@ -407,6 +411,19 @@ function pushRemote(opts) {
       return ok;
     });
   return sync.inFlight;
+}
+
+/* v2.3: 디바운스 없이 즉시 원격 동기화 (비밀번호 변경 등 보안 이벤트) — initialSyncFailed 가드는 pushRemote 가 그대로 적용 */
+function syncNow() {
+  if (!sync.enabled || !sync.ready) return Promise.resolve(false);
+  if (sync.timer) { clearTimeout(sync.timer); sync.timer = null; }
+  remotePending = false;
+  sync.dirty = true;
+  const budget = Math.min(DB_SYNC_TIMEOUT, 8000);
+  return Promise.race([
+    Promise.resolve(sync.inFlight).then(function () { sync.dirty = true; return pushRemote({ noRetry: false }); }).catch(function () { return false; }),
+    new Promise(function (r) { setTimeout(function () { r(false); }, budget); })
+  ]).then(function (ok) { return !!ok; });
 }
 
 /* 기본 임시 비밀번호 규칙: <아이디>1234!! */
@@ -907,6 +924,180 @@ function handlePvp(p, type, msg) {
   return false;
 }
 
+/* ────────────────────────── 파티 (v2.3.0 · 서버 권위) ──────────────────────────
+   - 방(room)과 독립: 서로 다른 맵에 있어도 같은 파티 유지 · 파티 HUD 용 상태 1초 주기 전송
+   - 초대(partyInvite) → 수락(partyAccept) / 거절(partyDecline) · 탈퇴(partyLeave) · 강퇴(partyKick, 파티장만)
+   - 혜택(서버 계산): 같은 맵 파티원 1명당 경험치·골드 +10% (최대 +30%)
+                      같은 보스 방 파티원 1명당 보스 피해 +10% · 처치 보상 +15% (partyReward) */
+const PARTY = {
+  MAX: 4,
+  INVITE_TTL: 60000,
+  EXP_PER: 0.10, GOLD_PER: 0.10, MAX_BONUS: 0.30,
+  BOSS_DMG_PER: 0.10, BOSS_REWARD_PER: 0.15,
+  TICK: 1000
+};
+const parties = new Map();
+let partySeq = 0;
+function cleanMap(v) {
+  const o = (v && typeof v === 'object') ? v : {};
+  const id = String(o.id || 'lobby').replace(/[^a-z0-9_:-]/gi, '').slice(0, 32) || 'lobby';
+  const kind = ['lobby', 'hunt', 'boss', 'tower', 'raid', 'pvp', 'tutorial', 'multi'].indexOf(o.kind) >= 0 ? o.kind : 'lobby';
+  const name = String(o.name || (kind === 'lobby' ? '마을' : id)).replace(/[\u0000-\u001f<>]/g, '').slice(0, 24);
+  return { id: id, kind: kind, name: name };
+}
+function mapOf(p) {
+  if (p.room) {
+    const r = p.room;
+    return { id: r.mode === 'boss' ? 'boss:' + (r.bossId || '') : r.mode === 'pvp' ? 'pvp' : 'hunt:' + (r.zoneId || ''), kind: r.mode === 'boss' ? 'boss' : r.mode === 'pvp' ? 'pvp' : 'hunt', name: r.mode === 'boss' ? (r.bossName || '보스') : (r.zoneName || '사냥터'), room: r.code };
+  }
+  const m = p.map || { id: 'lobby', kind: 'lobby', name: '마을' };
+  return { id: m.id, kind: m.kind, name: m.name, room: null };
+}
+function sameMapKey(m) { return (!m || m.kind === 'lobby' || m.kind === 'tutorial') ? '' : (m.room ? 'room:' + m.room : m.id); }
+function partyMemberInfo(pt, m) {
+  const mp = mapOf(m);
+  return {
+    id: m.id, name: m.name, level: m.level, jobId: m.jobId, guest: !!m.guest,
+    username: m.user ? m.user.username : null,
+    hp: Math.round(m.hp || 0), hpMax: Math.round(m.hpMax || 1), dead: !!m.dead,
+    map: mp.id, mapName: mp.name, mapKind: mp.kind, room: mp.room,
+    leader: pt.leader === m, online: !!(m.ws && m.ws.readyState === 1)
+  };
+}
+function partyBonusFor(pt, p) {
+  const key = sameMapKey(mapOf(p));
+  let same = 0, bossMates = 0;
+  pt.members.forEach((m) => {
+    if (m === p) return;
+    if (key && sameMapKey(mapOf(m)) === key) same++;
+    if (p.room && m.room === p.room && p.room.mode === 'boss') bossMates++;
+  });
+  return {
+    sameMap: same,
+    exp: Math.min(PARTY.MAX_BONUS, PARTY.EXP_PER * same),
+    gold: Math.min(PARTY.MAX_BONUS, PARTY.GOLD_PER * same),
+    bossDmg: PARTY.BOSS_DMG_PER * bossMates,
+    bossReward: PARTY.BOSS_REWARD_PER * bossMates
+  };
+}
+function partyState(pt, p) {
+  return {
+    t: 'party', id: pt.id, leader: pt.leader ? pt.leader.id : null, max: PARTY.MAX,
+    members: [...pt.members].map((m) => partyMemberInfo(pt, m)),
+    bonus: partyBonusFor(pt, p), you: p.id
+  };
+}
+function partyBroadcast(pt) { pt.members.forEach((m) => wsSend(m, partyState(pt, m))); }
+function partyCreate(leader) {
+  const pt = { id: 'pt' + (++partySeq).toString(36) + now().toString(36).slice(-4), leader: leader, members: new Set([leader]), createdAt: now() };
+  parties.set(pt.id, pt);
+  leader.party = pt;
+  return pt;
+}
+function partyRemove(p, reason) {
+  const pt = p.party;
+  if (!pt) return;
+  pt.members.delete(p);
+  p.party = null;
+  if (pt.leader === p) pt.leader = pt.members.values().next().value || null;
+  pt.members.forEach((m) => wsSend(m, { t: 'partyNote', reason: reason, id: p.id, name: p.name, leader: pt.leader ? pt.leader.id : null }));
+  if (pt.members.size <= 1) {
+    pt.members.forEach((m) => { m.party = null; wsSend(m, { t: 'partyDisband', reason: 'alone' }); });
+    pt.members.clear();
+    parties.delete(pt.id);
+    log('파티 해산:', pt.id);
+  } else partyBroadcast(pt);
+}
+function findClient(target, self) {
+  const t = String(target || '').slice(0, 24);
+  if (!t) return null;
+  for (const c of clients) { if (c !== self && c.id === t) return c; }
+  const low = t.toLowerCase();
+  for (const c of clients) { if (c !== self && ((c.name || '').toLowerCase() === low || (c.user && c.user.username.toLowerCase() === low))) return c; }
+  return null;
+}
+function onlineList(self) {
+  const out = [];
+  clients.forEach((c) => {
+    if (c === self || !c.ws || c.ws.readyState !== 1 || !c.authed) return;
+    const mp = mapOf(c);
+    out.push({ id: c.id, name: c.name, level: c.level, jobId: c.jobId, guest: !!c.guest, map: mp.id, mapName: mp.name, inParty: !!c.party, sameParty: !!(c.party && c.party === self.party) });
+  });
+  return out.slice(0, 60);
+}
+function handleParty(p, type, msg) {
+  if (type === 'presence') {
+    p.map = cleanMap(msg.map);
+    if (!p.room) {
+      if (msg.hp != null) p.hp = Math.max(0, Number(msg.hp) || 0);
+      if (msg.hpMax != null) p.hpMax = Math.max(1, Number(msg.hpMax) || 1);
+      p.dead = !!msg.dead;
+    }
+    if (msg.level) p.level = clamp(parseInt(msg.level, 10) || 1, 1, MAX_WS_LEVEL);
+    if (msg.jobId) p.jobId = String(msg.jobId).slice(0, 24);
+    p.lastPresence = now();
+    return true;
+  }
+  if (type === 'onlineList') { wsSend(p, { t: 'online', players: onlineList(p) }); return true; }
+  if (type === 'partyState') { if (p.party) wsSend(p, partyState(p.party, p)); else wsSend(p, { t: 'party', id: null, members: [], bonus: null, you: p.id }); return true; }
+  if (type === 'partyInvite') {
+    const target = findClient(msg.target, p);
+    if (!target || !target.authed) { wsSend(p, { t: 'err', msg: '초대할 플레이어를 찾을 수 없습니다.', code: 'no_target' }); return true; }
+    if (target.party && target.party === p.party) { wsSend(p, { t: 'err', msg: '이미 같은 파티입니다.', code: 'same_party' }); return true; }
+    if (target.party) { wsSend(p, { t: 'err', msg: target.name + ' 님은 이미 다른 파티에 있습니다.', code: 'in_party' }); return true; }
+    if (p.party && p.party.leader !== p) { wsSend(p, { t: 'err', msg: '파티장만 초대할 수 있습니다.', code: 'not_leader' }); return true; }
+    const pt = p.party || partyCreate(p);
+    if (pt.members.size >= PARTY.MAX) { wsSend(p, { t: 'err', msg: '파티가 가득 찼습니다. (최대 ' + PARTY.MAX + '명)', code: 'party_full' }); return true; }
+    if (!target.partyInvites) target.partyInvites = new Map();
+    target.partyInvites.set(pt.id, { from: p.id, at: now() });
+    wsSend(target, { t: 'partyInvite', partyId: pt.id, from: p.id, fromName: p.name, level: p.level, size: pt.members.size, ttl: PARTY.INVITE_TTL });
+    wsSend(p, { t: 'partyInviteSent', partyId: pt.id, to: target.id, toName: target.name });
+    partyBroadcast(pt);
+    return true;
+  }
+  if (type === 'partyAccept' || type === 'partyDecline') {
+    const pid = String(msg.partyId || '').slice(0, 32);
+    const inv = p.partyInvites && p.partyInvites.get(pid);
+    const pt = parties.get(pid);
+    if (p.partyInvites) p.partyInvites.delete(pid);
+    if (type === 'partyDecline') {
+      const from = inv && [...clients].find((c) => c.id === inv.from);
+      if (from) wsSend(from, { t: 'partyDeclined', by: p.id, byName: p.name });
+      return true;
+    }
+    if (!inv || !pt) { wsSend(p, { t: 'err', msg: '유효한 파티 초대가 없습니다.', code: 'no_invite' }); return true; }
+    if (now() - inv.at > PARTY.INVITE_TTL) { wsSend(p, { t: 'err', msg: '파티 초대가 만료되었습니다.', code: 'expired' }); return true; }
+    if (pt.members.size >= PARTY.MAX) { wsSend(p, { t: 'err', msg: '파티가 가득 찼습니다.', code: 'party_full' }); return true; }
+    if (p.party && p.party !== pt) partyRemove(p, 'leave');
+    pt.members.add(p);
+    p.party = pt;
+    pt.members.forEach((m) => { if (m !== p) wsSend(m, { t: 'partyNote', reason: 'join', id: p.id, name: p.name }); });
+    partyBroadcast(pt);
+    log('파티 가입:', pt.id, p.name, '(' + pt.members.size + '/' + PARTY.MAX + ')');
+    return true;
+  }
+  if (type === 'partyLeave') {
+    if (!p.party) return true;
+    partyRemove(p, 'leave');
+    wsSend(p, { t: 'party', id: null, members: [], bonus: null, you: p.id, left: true });
+    return true;
+  }
+  if (type === 'partyKick') {
+    const pt = p.party;
+    if (!pt) return true;
+    if (pt.leader !== p) { wsSend(p, { t: 'err', msg: '파티장만 강퇴할 수 있습니다.', code: 'not_leader' }); return true; }
+    const target = [...pt.members].find((m) => m.id === String(msg.target || ''));
+    if (!target || target === p) { wsSend(p, { t: 'err', msg: '강퇴할 파티원을 찾을 수 없습니다.', code: 'no_target' }); return true; }
+    partyRemove(target, 'kick');
+    wsSend(target, { t: 'partyKicked', by: p.id, byName: p.name });
+    wsSend(target, { t: 'party', id: null, members: [], bonus: null, you: target.id, kicked: true });
+    return true;
+  }
+  return false;
+}
+/* 파티 HUD 상태 1초 주기 */
+setInterval(() => { parties.forEach((pt) => { if (pt.members.size) partyBroadcast(pt); }); }, PARTY.TICK).unref?.();
+
 /* ────────────────────────── WebSocket 처리 ────────────────────────── */
 const MSG_LIMIT = 160; // 초당 메시지 상한
 
@@ -924,7 +1115,7 @@ function handleMessage(p, msg) {
       const user = db.users[u.username];
       p.user = user;
       p.name = String(msg.name || user.nickname || user.username).slice(0, 12);
-      p.level = clamp(parseInt(msg.level, 10) || 1, 1, 100);
+      p.level = clamp(parseInt(msg.level, 10) || 1, 1, MAX_WS_LEVEL);
       p.jobId = String(msg.jobId || 'apprentice').slice(0, 24);
       p.weapon = String(msg.weapon || 'wooden_club').slice(0, 32);
       p.weaponLv = clamp(parseInt(msg.weaponLv, 10) || 0, 0, 99);
@@ -937,6 +1128,7 @@ function handleMessage(p, msg) {
       p.pvp = cleanPvp(msg.pvp, p.level);
       p.pvpWins = (user.pvp && user.pvp.wins) || 0;
       p.pvpLosses = (user.pvp && user.pvp.losses) || 0;
+      p.authed = true;
       wsSend(p, { t: 'authOk', id: p.id, user: publicUser(user), serverTime: now() });
       wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
       if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
@@ -947,7 +1139,7 @@ function handleMessage(p, msg) {
     /* 토큰 없이도 게스트 참여 허용 (읽기 전용 아님 — 이름만 다름) */
     p.guest = true;
     p.name = String(msg.name || '게스트').slice(0, 12);
-    p.level = clamp(parseInt(msg.level, 10) || 1, 1, 100);
+    p.level = clamp(parseInt(msg.level, 10) || 1, 1, MAX_WS_LEVEL);
     p.jobId = String(msg.jobId || 'apprentice').slice(0, 24);
     p.weapon = String(msg.weapon || 'wooden_club').slice(0, 32);
     p.weaponLv = clamp(parseInt(msg.weaponLv, 10) || 0, 0, 99);
@@ -957,6 +1149,7 @@ function handleMessage(p, msg) {
     p.title = cleanTitle(msg.title);
     p.titles = cleanTitles(msg.titles);
     p.pvp = cleanPvp(msg.pvp, p.level);
+    p.authed = true;
     wsSend(p, { t: 'authOk', id: p.id, guest: true, serverTime: now() });
     wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
     if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
@@ -967,6 +1160,8 @@ function handleMessage(p, msg) {
     wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
     return;
   }
+
+  if (type === 'presence' || type === 'onlineList' || type.indexOf('party') === 0) { handleParty(p, type, msg); return; }
 
   if (type === 'pos') {
     if (!p.room) return;
@@ -1078,17 +1273,30 @@ function handleMessage(p, msg) {
   if (type === 'bossHit') {
     const r = p.room;
     if (!r || !r.boss || r.boss.dead) return;
-    const dmg = clamp(Number(msg.dmg) || 0, 0, 1e9);
+    let dmg = clamp(Number(msg.dmg) || 0, 0, 1e9);
     if (!dmg) return;
+    /* v2.3 파티 보스 협력: 같은 방에 있는 파티원 1명당 피해 +10% (서버 계산) */
+    let coop = 0;
+    if (p.party) p.party.members.forEach((m) => { if (m !== p && m.room === r) coop++; });
+    if (coop) dmg = Math.round(dmg * (1 + PARTY.BOSS_DMG_PER * coop));
     r.boss.hp = Math.max(0, r.boss.hp - dmg);
     const dead = r.boss.hp <= 0;
     if (dead) r.boss.dead = true;
     const out = {
       t: 'boss', hp: r.boss.hp, maxHp: r.boss.maxHp, dmg: dmg,
-      by: p.id, byName: p.name, dead: !!r.boss.dead, x: Math.round(p.x), y: Math.round(p.y)
+      by: p.id, byName: p.name, dead: !!r.boss.dead, x: Math.round(p.x), y: Math.round(p.y), coop: coop
     };
     r.players.forEach((pl) => wsSend(pl, out));
-    if (dead) log('보스 처치:', r.bossId, 'room', r.code);
+    if (dead) {
+      log('보스 처치:', r.bossId, 'room', r.code);
+      /* 파티 협력 보상: 같은 방 파티원 수에 비례 */
+      r.players.forEach((pl) => {
+        if (!pl.party) return;
+        let mates = 0;
+        pl.party.members.forEach((m) => { if (m !== pl && m.room === r) mates++; });
+        if (mates) wsSend(pl, { t: 'partyReward', kind: 'boss', bossId: r.bossId, mates: mates, mult: Math.round(PARTY.BOSS_REWARD_PER * mates * 100) / 100 });
+      });
+    }
     return;
   }
 
@@ -1146,7 +1354,7 @@ function handleMessage(p, msg) {
   }
 
   if (type === 'profile') {
-    if (msg.level) p.level = clamp(parseInt(msg.level, 10) || 1, 1, 100);
+    if (msg.level) p.level = clamp(parseInt(msg.level, 10) || 1, 1, MAX_WS_LEVEL);
     if (msg.jobId) p.jobId = String(msg.jobId).slice(0, 24);
     if (msg.name) p.name = String(msg.name).slice(0, 12);
     if (msg.weapon) p.weapon = String(msg.weapon).slice(0, 32);
@@ -1184,16 +1392,98 @@ function cleanGuild(b) {
     xp: clamp(parseInt(b.xp, 10) || 0, 0, 1e7)
   };
 }
-function guildPublic(g) {
+/* v2.3: 길드별 실제 가입 멤버 — 계정(u.guild) · 유저 길드 g.members · (구 세이브) 캐릭터 세이브의 guild.id 를 통합 */
+const GUILD_ROLE = { leader: '길드장', officer: '부길드장', member: '길드원' };
+function guildExists(id) { return !!(db.guilds[id] || NPC_GUILDS.find((x) => x.id === id)); }
+function userGuildId(u) {
+  if (u.guild && typeof u.guild === 'object') return u.guild.id || null; /* 명시적 탈퇴는 { id:null } */
+  /* 구 세이브 호환: 서버 기록이 없으면 가장 최근 캐릭터 세이브의 길드 */
+  let best = null, bestAt = -1;
+  for (let i = 0; i < 3; i++) {
+    const c = u.chars && u.chars[i];
+    if (!c || !c.guild || !c.guild.id) continue;
+    const at = (u.charUpdated && u.charUpdated[i]) || 0;
+    if (at > bestAt) { best = c.guild.id; bestAt = at; }
+  }
+  return best;
+}
+function guildMemberIndex() {
+  const idx = {};
+  const add = (gid, uname) => { if (!gid || !db.users[uname]) return; (idx[gid] = idx[gid] || new Set()).add(uname); };
+  Object.keys(db.users).forEach((un) => { const gid = userGuildId(db.users[un]); if (gid) add(gid, un); });
+  Object.keys(db.guilds || {}).forEach((gid) => {
+    const g = db.guilds[gid];
+    Object.keys((g && g.members) || {}).forEach((un) => {
+      const u = db.users[un];
+      if (!u) return;
+      const ug = userGuildId(u);
+      if (!ug || ug === gid) add(gid, un); /* 다른 길드로 옮긴 계정은 제외 */
+    });
+  });
+  return idx;
+}
+function memberChar(u, gid) {
+  let best = null, bestAt = -1, any = null, anyAt = -1;
+  for (let i = 0; i < 3; i++) {
+    const c = u.chars && u.chars[i];
+    if (!c) continue;
+    const at = (u.charUpdated && u.charUpdated[i]) || 0;
+    if (c.guild && c.guild.id === gid && at > bestAt) { best = c; bestAt = at; }
+    if (at > anyAt) { any = c; anyAt = at; }
+  }
+  return best || any;
+}
+function guildMembers(gid, idx) {
+  idx = idx || guildMemberIndex();
+  const g = db.guilds[gid];
+  const set = idx[gid] || new Set();
+  const live = {};
+  clients.forEach((c) => { if (c.user && c.ws && c.ws.readyState === 1) live[c.user.username] = c; });
+  const list = [...set].map((un) => {
+    const u = db.users[un];
+    const ch = memberChar(u, gid);
+    const role = (g && g.owner === un) ? 'leader' : ((u.guild && u.guild.id === gid && GUILD_ROLE[u.guild.role] && u.guild.role !== 'leader') ? u.guild.role : 'member');
+    const contrib = Math.max(
+      Math.floor(Number(u.guild && u.guild.id === gid ? u.guild.contrib : 0) || 0),
+      Math.floor(Number(ch && ch.guild && ch.guild.id === gid ? (ch.guild.contrib || ch.guild.points) : 0) || 0)
+    );
+    const c = live[un];
+    const mp = c ? mapOf(c) : null;
+    return {
+      username: un,
+      nickname: (ch && ch.name) || u.nickname || un,
+      accountNick: u.nickname || un,
+      level: c ? c.level : ((ch && ch.level) || 1),
+      jobId: (c && c.jobId) || (ch && ch.jobId) || 'apprentice',
+      role: role, roleName: GUILD_ROLE[role],
+      contribution: contrib,
+      online: !!c,
+      map: mp ? mp.name : null,
+      joinedAt: (u.guild && u.guild.id === gid && u.guild.joinedAt) || (g && g.members && g.members[un]) || 0,
+      lastLogin: u.lastLogin || 0
+    };
+  });
+  list.sort((a, b) => ((b.role === 'leader') - (a.role === 'leader')) || ((b.online ? 1 : 0) - (a.online ? 1 : 0)) || (b.contribution - a.contribution) || (b.level - a.level));
+  return list;
+}
+function setUserGuild(u, gid, role) {
+  if (!u) return;
+  const prev = u.guild && u.guild.id === gid ? u.guild : null;
+  if (!gid) { u.guild = { id: null, leftAt: now() }; return; }
+  u.guild = { id: gid, role: role || (prev && prev.role) || 'member', joinedAt: (prev && prev.joinedAt) || now(), contrib: (prev && prev.contrib) || 0 };
+}
+function guildPublic(g, idx) {
+  const n = idx ? ((idx[g.id] && idx[g.id].size) || 0) : Object.keys(g.members || {}).length;
   return {
     id: g.id, name: g.name, tag: g.tag || '', emblem: g.emblem || '🪵', desc: g.desc || '',
-    level: g.level || 1, xp: g.xp || 0, members: Object.keys(g.members || {}).length,
+    level: g.level || 1, xp: g.xp || 0, members: n,
     owner: g.owner || '', npc: false
   };
 }
 function guildList() {
-  const user = Object.keys(db.guilds || {}).map((k) => guildPublic(db.guilds[k]));
-  return NPC_GUILDS.map((g) => Object.assign({}, g)).concat(user).sort((a, b) => (b.level - a.level) || (b.members - a.members));
+  const idx = guildMemberIndex();
+  const user = Object.keys(db.guilds || {}).map((k) => guildPublic(db.guilds[k], idx));
+  return NPC_GUILDS.map((g) => Object.assign({}, g, { members: (idx[g.id] && idx[g.id].size) || 0 })).concat(user).sort((a, b) => (b.level - a.level) || (b.members - a.members));
 }
 
 /* ────────────────────────── HTTP 라우터 ────────────────────────── */
@@ -1280,6 +1570,29 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, user: publicUser(a.user, true) });
   }
 
+  /* ── v2.3 비밀번호 변경: 현재 비밀번호 검증 → 기존 해시 규칙으로 재해시 → 모든 세션 폐기 + 새 토큰 → 원격 즉시 동기화 ── */
+  if ((seg === '/api/auth/change-password' || seg === '/api/change-password') && req.method === 'POST') {
+    const body = await readBody(req);
+    const ip = ipOf(req);
+    if (!rateLimit(ip, 'chpw', 12, 60000)) return send(res, 429, { ok: false, error: 'too_many_requests', msg: '잠시 후 다시 시도하세요.' });
+    const a = authUser(req, body);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    const cur = String(body.currentPasswordHash || (body.currentPassword ? sha256(body.currentPassword) : '')).toLowerCase();
+    const next = String(body.newPasswordHash || (body.newPassword ? sha256(body.newPassword) : '')).toLowerCase();
+    if (!cur || a.user.hash !== cur) return send(res, 403, { ok: false, error: 'wrong_password', msg: '현재 비밀번호가 올바르지 않습니다.' });
+    if (!/^[a-f0-9]{64}$/.test(next)) return send(res, 400, { ok: false, error: 'bad_password', msg: '새 비밀번호는 4자 이상이어야 합니다.' });
+    if (next === cur) return send(res, 400, { ok: false, error: 'same_password', msg: '현재 비밀번호와 다른 비밀번호를 입력하세요.' });
+    const u = a.user;
+    u.hash = next;
+    u.passwordChangedAt = now();
+    const revoked = revokeSessions(u.username);   /* 이전 토큰(현재 토큰 포함) 무효화 */
+    const tok = makeSession(u);                     /* 새 토큰 발급 */
+    saveDb(true, { user: u.username });
+    const synced = await syncNow();
+    log('비밀번호 변경:', u.username, '/ 세션 폐기', revoked, '/ 원격 동기화', synced);
+    return send(res, 200, { ok: true, token: tok, user: publicUser(u, true), revokedSessions: revoked, changedAt: u.passwordChangedAt, synced: synced, syncEnabled: !!sync.enabled });
+  }
+
   /* ── 세이브 ── */
   if (seg === '/api/save' && req.method === 'POST') {
     const body = await readBody(req);
@@ -1290,6 +1603,22 @@ async function api(req, res, url) {
     if (data !== null && (!data || typeof data !== 'object')) return send(res, 400, { ok: false, error: 'bad_data', msg: '세이브 데이터가 없습니다.' });
     if (!a.user.chars) a.user.chars = { 0: null, 1: null, 2: null };
     if (!a.user.charUpdated) a.user.charUpdated = {};
+    /* v2.3: 길드 가입 상태를 서버가 관리 — 이 캐릭터의 길드 변화(가입/이동/탈퇴)를 계정 멤버십에 반영 */
+    try {
+      const prevChar = a.user.chars[slot];
+      const prevGid = prevChar && prevChar.guild && prevChar.guild.id;
+      const nextGid = data && data.guild && typeof data.guild === 'object' ? String(data.guild.id || '').slice(0, 40) : null;
+      const curGid = a.user.guild && typeof a.user.guild === 'object' ? a.user.guild.id : undefined;
+      if (nextGid && guildExists(nextGid)) {
+        if (curGid !== nextGid) setUserGuild(a.user, nextGid, db.guilds[nextGid] && db.guilds[nextGid].owner === a.user.username ? 'leader' : 'member');
+        if (db.guilds[nextGid]) { const gm = db.guilds[nextGid].members || (db.guilds[nextGid].members = {}); if (!gm[a.user.username]) gm[a.user.username] = now(); }
+        const cb = Math.floor(Number(data.guild.contrib) || 0);
+        if (cb > 0 && a.user.guild) a.user.guild.contrib = clamp(Math.max(a.user.guild.contrib || 0, cb), 0, 1e9);
+      } else if (!nextGid && prevGid && curGid === prevGid && data !== undefined) {
+        setUserGuild(a.user, null);
+        if (db.guilds[prevGid] && db.guilds[prevGid].members) delete db.guilds[prevGid].members[a.user.username];
+      }
+    } catch (e) { /* 길드 동기화 실패는 세이브를 막지 않음 */ }
     a.user.chars[slot] = data === null ? null : data;
     a.user.charUpdated[slot] = now();
     if (a.user.nickname !== data.name && data.name) { /* 닉네임은 캐릭터 이름을 따라가지 않음 */ }
@@ -1332,6 +1661,15 @@ async function api(req, res, url) {
   }
 
   /* ── 길드(클랜) 검색 · 등록 · 가입 ── */
+  if ((seg === '/api/guilds/members' || (seg === '/api/guilds' && url.searchParams.get('id'))) && req.method === 'GET') {
+    const gid = String(url.searchParams.get('id') || '').slice(0, 40);
+    const all = guildList();
+    const g = all.find((x) => x.id === gid);
+    if (!g) return send(res, 404, { ok: false, error: 'no_guild', msg: '존재하지 않는 길드입니다.' });
+    const members = guildMembers(gid);
+    g.members = members.length;
+    return send(res, 200, { ok: true, guild: g, members: members, count: members.length, online: members.filter((m) => m.online).length });
+  }
   if (seg === '/api/guilds' && req.method === 'GET') {
     const q = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 20);
     const all = guildList();
@@ -1351,8 +1689,9 @@ async function api(req, res, url) {
     const members = (prev && prev.members) || {};
     members[a.user.username] = members[a.user.username] || now();
     db.guilds[g.id] = Object.assign({}, prev || {}, g, { owner: (prev && prev.owner) || a.user.username, members: members, updatedAt: now(), createdAt: (prev && prev.createdAt) || now() });
+    setUserGuild(a.user, g.id, db.guilds[g.id].owner === a.user.username ? 'leader' : 'member');
     saveDb(false, { user: a.user.username });
-    return send(res, 200, { ok: true, guild: guildPublic(db.guilds[g.id]) });
+    return send(res, 200, { ok: true, guild: guildPublic(db.guilds[g.id], guildMemberIndex()) });
   }
   if ((seg === '/api/guilds/join' || seg === '/api/guilds/leave') && req.method === 'POST') {
     const body = await readBody(req);
@@ -1366,14 +1705,18 @@ async function api(req, res, url) {
       if (!g) {
         const npc = NPC_GUILDS.find((x) => x.id === id);
         if (!npc) return send(res, 404, { ok: false, error: 'no_guild', msg: '존재하지 않는 길드입니다.' });
+        setUserGuild(a.user, id, 'member');
         saveDb(false, { user: uname });
-        return send(res, 200, { ok: true, guild: Object.assign({}, npc) });
+        const ix = guildMemberIndex();
+        return send(res, 200, { ok: true, guild: Object.assign({}, npc, { members: (ix[id] && ix[id].size) || 0 }) });
       }
       if (!g.members) g.members = {};
       g.members[uname] = now();
+      setUserGuild(a.user, id, g.owner === uname ? 'leader' : 'member');
       saveDb(false, { user: uname });
-      return send(res, 200, { ok: true, guild: guildPublic(g) });
+      return send(res, 200, { ok: true, guild: guildPublic(g, guildMemberIndex()) });
     }
+    setUserGuild(a.user, null);
     saveDb(false, { user: uname });
     return send(res, 200, { ok: true });
   }
@@ -1581,7 +1924,7 @@ h1{color:#f5c451;font-size:22px}code{background:#131b2b;padding:2px 6px;border-r
 프론트엔드(<code>chrono-club-rpg</code>)를 같은 서버에 두면 <code>/</code> 에서 게임이 열립니다.<br>
 현재 정적 파일 루트: <code>${ROOTS.join(', ') || '(없음)'}</code></p>
 <h3>API</h3>
-<p><code>GET /health</code> · <code>POST /api/register</code> · <code>POST /api/login</code> · <code>POST /api/save</code> · <code>GET /api/load</code> · <code>GET /api/gifts</code> · <code>POST /api/gifts/claim</code> · <code>GET /api/admin/users</code> · <code>POST /api/admin/reset-password</code> · <code>POST /api/admin/broadcast</code> · <code>POST /api/admin/gift</code> · <code>POST /api/admin/kick</code> · <code>POST /api/admin/delete-user</code> · <code>POST /api/admin/sync</code> · <code>WS /ws</code></p>
+<p><code>GET /health</code> · <code>POST /api/register</code> · <code>POST /api/login</code> · <code>POST /api/save</code> · <code>GET /api/load</code> · <code>GET /api/gifts</code> · <code>POST /api/gifts/claim</code> · <code>GET /api/admin/users</code> · <code>POST /api/admin/reset-password</code> · <code>POST /api/admin/broadcast</code> · <code>POST /api/admin/gift</code> · <code>POST /api/admin/kick</code> · <code>POST /api/admin/delete-user</code> · <code>POST /api/admin/sync</code> · <code>POST /api/auth/change-password</code> · <code>GET /api/guilds?id=</code> · <code>GET /api/guilds/members?id=</code> · <code>WS /ws</code> (party*)</p>
 <h3>열린 방</h3><ul>${roomsList}</ul>
 <p style="color:#7d8aa8;font-size:12px">프론트에서 <code>SERVER_URL</code> 을 이 주소로 설정하면 연결됩니다.<br>
 기본 관리자: <code>admin / admin1234!!</code> · 임시 비밀번호 규칙: <code>&lt;아이디&gt;1234!!</code></p>
@@ -1642,6 +1985,7 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    try { partyRemove(p, 'disconnect'); } catch (e) { /* ignore */ }
     leaveRoom(p);
     clients.delete(p);
     log('WS 종료:', p.name, p.id);

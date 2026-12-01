@@ -1,4 +1,23 @@
-# 크로노 RPG 서버 v2.2.0 (v4)
+# 크로노 RPG 서버 v2.3.0 (v5)
+
+> v2.3.0: 유저 파티(WS `party*`, 서버 권위 보너스), 비밀번호 변경 API(`/api/auth/change-password`), 길드별 실제 가입 멤버 목록(`/api/guilds?id=`, `/api/guilds/members`), WS 레벨 상한 9999(레벨 한계 해제). `DB_SYNC_TIMEOUT=12000` · `initialSyncFailed` 가드 · 기존 DB/세이브 호환 그대로.
+
+### v2.3 API · WS 요약
+
+| 종류 | 내용 |
+| --- | --- |
+| WS `presence {map:{id,kind,name},hp,hpMax,dead,level,jobId}` | 현재 맵·HP 보고(방 밖에서도) → 파티 HUD 용 |
+| WS `onlineList` → `online {players}` | 인증된 접속자 목록(이름·Lv·맵·파티 여부) |
+| WS `partyInvite {target: id\|닉네임}` | 파티 없으면 생성(초대자=파티장) → 대상에게 `partyInvite {partyId,from,fromName,ttl:60000}` · 오류 `not_leader`/`in_party`/`same_party`/`party_full`(최대 4) |
+| WS `partyAccept {partyId}` / `partyDecline {partyId}` | 가입 → 전원 `party` 상태 / 거절 → 초대자 `partyDeclined` |
+| WS `partyLeave` · `partyKick {target}` | 탈퇴 / 강퇴(파티장만, 대상 `partyKicked`). 1명 남으면 `partyDisband`, 파티장 이탈 시 위임, 접속 종료 시 자동 이탈 |
+| WS `party` (1초 주기) | `{id,leader,members:[{id,name,level,jobId,hp,hpMax,map,mapName,room,leader}],bonus:{sameMap,exp,gold,bossDmg,bossReward}}` |
+| 보스 협력 | 같은 보스 방 파티원 1명당 `bossHit` 피해 +10%(서버 계산, `boss.coop`) · 처치 시 각자 `partyReward {kind:'boss',mates,mult}` (+15%/명) |
+| `POST /api/auth/change-password` (별칭 `/api/change-password`) | Bearer 토큰 + `currentPasswordHash`·`newPasswordHash`(또는 평문 `currentPassword`·`newPassword`). 현재 해시 불일치 403 `wrong_password`(세션 유지), 형식 400 `bad_password`, 동일 400 `same_password`. 성공 시 기존 해시 규칙으로 교체 → 계정 세션 전부 폐기 → 새 `token` 발급 → **DB_SYNC_URL 즉시 동기화**(디바운스 무시, `synced` 반환, initialSyncFailed 가드 중에는 원격 덮어쓰기 안 함) |
+| `GET /api/guilds?id=<gid>` · `GET /api/guilds/members?id=` | `{guild, members:[{username,nickname,accountNick,level,jobId,role,roleName,contribution,online,map,joinedAt,lastLogin}], count, online}` — 길드장→접속 중→기여도 순 |
+| 길드 멤버십 | 계정 `users[].guild {id,role,joinedAt,contrib}` + 유저 길드 `guilds[].members` + (구 세이브) 캐릭터 세이브 `guild.id` 통합. join/leave/등록/세이브(`data.guild` 변화)로 서버가 갱신 · NPC 길드 가입도 기록 · 목록 `members` 수 = 실제 인원 |
+
+테스트: `npm run smoke` · `npm run test:sync`(36) · `npm run test:pvp`(48) · `npm run test:party`(26) · `npm run test:password`(23) · `npm run test:guildmembers`(20) · `npm test`(전체)
 
 > v2.2.0: 실시간 PvP(결투장 방 `mode:'pvp'`, 서버 권위 판정), 클랜 검색/등록 API, PvP 전적·랭킹, 다이아 선물. 기존 DB·세이브 그대로 호환.
 
