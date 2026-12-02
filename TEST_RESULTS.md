@@ -1,4 +1,88 @@
-# 크로노 RPG 서버 v2.3.0 테스트 결과 (2026-12-01 KST)
+# 크로노 RPG 서버 v2.4.0 테스트 결과 (2026-12-02 KST)
+
+| 스위트 | 결과 |
+| --- | --- |
+| npm run smoke (실행 중 서버 3111) | ALL PASS (19) |
+| npm run test:sync | 36 PASS / 0 FAIL |
+| npm run test:pvp (실행 중 서버 3111) | 48 PASS / 0 FAIL |
+| npm run test:party | 26 PASS / 0 FAIL |
+| npm run test:password | 23 PASS / 0 FAIL |
+| npm run test:guildmembers | 20 PASS / 0 FAIL |
+| **npm run test:gift (신규 · 유저 간 선물)** | **52 PASS / 0 FAIL** |
+| npm test (sync · pvp · party · password · guild · gift 연속) | 전체 통과 (exit 0) |
+| node --check server.js test/*.js | 통과 |
+
+- `/health` version `2.4.0` · `syncTimeout` 12000 · `initialSyncFailed` 가드 유지 (DB_SYNC_TIMEOUT=12000 코드 그대로)
+- 변경된 기존 테스트(버전 기대값만): `test/party.js` 10행, `test/password.js` 12행, `test/pvp.js` 54행 `'2.3.0'` → `'2.4.0'`
+- `package.json` · `package-lock.json` version 2.4.0, `test:gift` 스크립트 추가, `npm test` 에 gift 포함
+- 참고: `test:pvp` 는 한 번 "pow/range 과장 신고 ≤560" 항목이 673 으로 실패한 적이 있음(피해 난수·치명). PvP 서버 코드는 v2.3.0 과 동일, 이후 단독 4회 + npm test 1회 모두 48/48.
+- 프론트 E2E(v2.4 117 · v2.3 162 · v2.2 101 · v2.1 77 · touch 28)는 프론트 TEST_RESULTS.md 참고
+
+## test:gift
+```
+PASS — /health 2.4.0 · syncTimeout 12000 · initialSyncFailed=false (2.4.0)
+PASS — 구 세이브(v6giftSeq 없음) 그대로 저장·로드
+[1] 검증 · 어뷰징 차단
+PASS — 토큰 없이 → 401
+PASS — 음수 → 400 bad_amount
+PASS — 0 → 400 empty_gift
+PASS — 소수 → 400 bad_amount
+PASS — "NaN" 문자열 → 400 bad_amount
+PASS — 숫자 문자열 "100" → 400 (정수 number 만 허용)
+PASS — 천문학적 수량 → 400 (over_limit)
+PASS — Infinity(→null) → 400 (empty_gift)
+PASS — 보유 골드 초과 → 400 insufficient
+PASS — 보유 아이템 초과 → 400 insufficient
+PASS — 알 수 없는 아이템 id → 400 unknown_item
+PASS — 선물 불가 아이템(seed_world) → 400 unknown_item
+PASS — 아이템 음수 수량 → 400
+PASS — 아이템 배열 형식 → 400 bad_items
+PASS — 자기 자신(아이디) → 400 self_gift
+PASS — 자기 자신(닉네임) → 400 self_gift
+PASS — 존재하지 않는 유저 → 404 unknown_recipient
+PASS — 중복 닉네임 → 400 ambiguous_recipient (아이디로 보내기 안내)
+PASS — (새싹) 자기 자신 우선 차단
+PASS — Lv.5 미만 캐릭터 → 403 level_too_low
+PASS — 빈 슬롯 → 400 no_character
+PASS — 실패한 요청은 아무것도 차감하지 않음
+[2] 온라인 수신자: 실시간 WS 통보
+PASS — 선물 전송 성공 · 실시간 1명 · 선물함 1건 ([200,1,1])
+PASS — 서버 권위 차감 결과 반환 (골드·강화석·파편·아이템) ({"gold":75000,"stones":400,"shards":25,"items":{"scroll_luck":3,"mat_slime":20}})
+PASS — 원장 seq=1 · 메시지 HTML 제거 (힘내!  b)
+PASS — WS userGift 실시간 통보(보낸 사람 닉네임 · 내용 · 대기 수) (주는이)
+PASS — 보낸 사람 저장 세이브에서 실제 차감(영속)
+[3] 늦게 도착한 구 세이브 보정 (giftLedger)
+PASS — 선물 이전 세이브 → 서버가 누락 차감 재적용 · giftAdjust 반환
+PASS — 차감이 되돌아가지 않음 (다른 변경은 반영: Lv.31) ([75000,31])
+PASS — 최신 seq 세이브는 그대로 저장 (이중 차감 없음)
+[4] 오프라인 수신자: 선물함 → 수령
+PASS — 오프라인(캐릭터 이름으로 지정) → 선물함 적재 · 실시간 0 ([0,2])
+PASS — GET /api/gifts → 선물함 2건 (운영자 선물 목록과 분리)
+PASS — /api/me pendingMail=2
+PASS — 재접속 시 대기 선물 알림(userGift replay)
+PASS — 선택 수령 1건 · 남은 1건
+PASS — 받는 사람 저장 세이브에 지급(영속) ([26000,110])
+PASS — 같은 선물 재수령 → 409 already_claimed
+PASS — 동시 수령 2회 → 1회만 성공 (중복 지급 없음) (200,409)
+PASS — 두 번째 선물 정확히 1회 지급 (27000)
+PASS — 빈 선물함 전체 수령 → 0건
+PASS — 캐릭터 없는 슬롯으로 수령 → 400
+PASS — 기존 운영자 선물 수령(/api/gifts/claim {}) 호환 유지
+[5] 빈도 제한 · 영속 · 원격 동기화
+PASS — 1분당 6회 초과 → 429 too_many_requests ([6,2])
+PASS — DB_SYNC 원격 DB에 선물함/세이브 반영 (다른 쓰기와 동일)
+PASS — 로컬 db.json 영속 (선물함 · 원장 · 일일 집계) ([4,6])
+[6] 재기동 후 선물함 유지 · 일일 한도
+PASS — 재기동 후 선물함 4건 유지
+PASS — 일일 전송 횟수 한도(테스트 8회) → 429 daily_limit ([2,429])
+PASS — 오늘 전송 집계 8 (8)
+PASS — 일일 골드 한도(5천만) 초과 → 429 ([40000000,"daily_limit"])
+PASS — 1회 골드 상한(2천만) 초과 → 400 over_limit
+```
+
+---
+
+## (이전) 크로노 RPG 서버 v2.3.0 테스트 결과 (2026-12-01 KST)
 
 | 스위트 | 결과 |
 | --- | --- |

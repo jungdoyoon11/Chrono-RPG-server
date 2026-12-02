@@ -13,6 +13,10 @@
    · v2.3.0: 유저 파티(초대/수락/거절/탈퇴/강퇴 · 파티 HUD · 사냥/보스 협력 보너스)
              비밀번호 변경 API(/api/auth/change-password · 토큰 재발급 · 즉시 원격 동기화)
              길드별 실제 가입 멤버 목록(/api/guilds?id= · /api/guilds/members)
+   · v2.4.0: 유저 간 선물(POST /api/gifts/send · GET /api/gifts(mail) · POST /api/gifts/claim {mail:true})
+             서버 권위 차감/지급(저장된 세이브 기준) · 선물 원장(giftLedger)으로 늦게 도착한 세이브 보정
+             온라인 WS 'userGift' 통보 · 오프라인 선물함 · 음수/0/소수/NaN/보유량 초과/자기 자신/미존재/
+             알 수 없는 아이템/요청 빈도/일일 한도/중복 수령 차단
    ============================================================ */
 'use strict';
 
@@ -22,7 +26,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const VERSION = '2.3.0';
+const VERSION = '2.4.0';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -457,6 +461,7 @@ function publicUser(u, withChars) {
     out.slots = slots;
     out.slotCount = slots.filter(Boolean).length;
     out.pendingGifts = (u.gifts && u.gifts.length) || 0;
+    out.pendingMail = (u.mail && u.mail.length) || 0;
   }
   return out;
 }
@@ -736,6 +741,123 @@ function cleanGift(body) {
   }
   g.msg = String(body.msg || '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, 80);
   return any ? g : null;
+}
+
+/* ───────────── v2.4 유저 간 선물 ───────────── */
+const UGIFT = {
+  MIN_LEVEL: parseInt(process.env.GIFT_MIN_LEVEL, 10) || 5,          /* 보내는 캐릭터 최소 레벨 */
+  PER_MIN: parseInt(process.env.GIFT_PER_MIN, 10) || 6,              /* 계정당 1분 최대 전송 */
+  DAILY_COUNT: parseInt(process.env.GIFT_DAILY_COUNT, 10) || 20,     /* 계정당 하루 최대 전송 */
+  DAILY: { gold: 50000000, stones: 20000, shards: 2000, items: 300 }, /* 계정당 하루 최대 전송량 */
+  PER_GIFT: { gold: 20000000, stones: 10000, shards: 1000, items: 200 },
+  MAILBOX: 100,                                                      /* 받는 사람 선물함 최대 */
+  LEDGER_KEEP: 200,
+  CURRENCIES: ['gold', 'stones', 'shards'],
+  /* 선물 가능한 아이템 (그 외 id 는 unknown_item) */
+  ITEMS: ['potion_hp', 'potion_big', 'potion_hp2', 'potion_hp3', 'potion_mp', 'potion_mp2', 'potion_mp3',
+    'scroll_protect', 'scroll_restore', 'scroll_luck', 'scroll_awaken',
+    'mat_slime', 'mat_goblin', 'mat_forest', 'mat_lava', 'mat_rift',
+    'relic_shard', 'relic_core', 'core_frost', 'core_gear', 'core_abyss', 'core_time']
+};
+const giftTimes = new Map(); /* 계정별 최근 1분 선물 전송 시각 (메모리) */
+function kstDay() { const d = new Date(now() + 9 * 3600 * 1000); return d.toISOString().slice(0, 10); }
+function isPosInt(v) { return typeof v === 'number' && Number.isInteger(v) && v > 0 && Number.isFinite(v); }
+/* 요청 본문 → { gold, stones, shards, items } (잘못된 값은 error) */
+function parseUserGift(body) {
+  const out = { items: {} };
+  let any = false;
+  for (const k of UGIFT.CURRENCIES) {
+    const v = body[k];
+    if (v === undefined || v === null || v === 0 || v === '') continue;
+    if (!isPosInt(v)) return { error: 'bad_amount', msg: k + ' 수량은 1 이상의 정수여야 합니다.' };
+    if (v > UGIFT.PER_GIFT[k]) return { error: 'over_limit', msg: '한 번에 보낼 수 있는 ' + k + ' 최대치(' + UGIFT.PER_GIFT[k] + ')를 넘었습니다.' };
+    out[k] = v; any = true;
+  }
+  if (body.items !== undefined && body.items !== null) {
+    if (typeof body.items !== 'object' || Array.isArray(body.items)) return { error: 'bad_items', msg: '아이템 형식이 올바르지 않습니다.' };
+    const ids = Object.keys(body.items);
+    if (ids.length > 10) return { error: 'too_many_items', msg: '아이템은 한 번에 10종까지 보낼 수 있습니다.' };
+    let total = 0;
+    for (const id of ids) {
+      if (UGIFT.ITEMS.indexOf(id) < 0) return { error: 'unknown_item', msg: '선물할 수 없는 아이템입니다: ' + String(id).slice(0, 32) };
+      const q = body.items[id];
+      if (!isPosInt(q)) return { error: 'bad_amount', msg: '아이템 수량은 1 이상의 정수여야 합니다.' };
+      out.items[id] = q; total += q; any = true;
+    }
+    if (total > UGIFT.PER_GIFT.items) return { error: 'over_limit', msg: '한 번에 보낼 수 있는 아이템 수(' + UGIFT.PER_GIFT.items + ')를 넘었습니다.' };
+  }
+  if (!any) return { error: 'empty_gift', msg: '보낼 재화나 아이템을 입력하세요.' };
+  return { gift: out };
+}
+function giftItemsTotal(g) { return Object.keys(g.items || {}).reduce((a, k) => a + (g.items[k] || 0), 0); }
+/* 아이디(대소문자 무시) → 계정 닉네임 → 캐릭터 이름 순으로 받는 사람 찾기 */
+function findRecipient(to) {
+  const q = String(to || '').trim();
+  if (!q || q.length > 32) return { error: 'bad_recipient', msg: '받는 사람 아이디 또는 닉네임을 입력하세요.' };
+  const low = q.toLowerCase();
+  const byId = Object.values(db.users).find((u) => u && u.username && u.username.toLowerCase() === low);
+  if (byId) return { user: byId };
+  const byNick = Object.values(db.users).filter((u) => u && (u.nickname || '') === q);
+  if (byNick.length === 1) return { user: byNick[0] };
+  if (byNick.length > 1) return { error: 'ambiguous_recipient', msg: '같은 닉네임이 여러 명입니다. 아이디로 보내 주세요.' };
+  const byChar = Object.values(db.users).filter((u) => u && u.chars && [0, 1, 2].some((i) => u.chars[i] && u.chars[i].name === q));
+  if (byChar.length === 1) return { user: byChar[0] };
+  if (byChar.length > 1) return { error: 'ambiguous_recipient', msg: '같은 캐릭터 이름이 여러 명입니다. 아이디로 보내 주세요.' };
+  return { error: 'unknown_recipient', msg: '존재하지 않는 유저입니다.' };
+}
+function charBalance(c, k) {
+  if (!c) return 0;
+  if (k === 'shards') return Math.floor(Number(c.rebirth && c.rebirth.shards) || 0);
+  return Math.floor(Number(c[k]) || 0);
+}
+/* 세이브(캐릭터 데이터)에 증감 적용 — 음수가 되지 않도록 0 하한 */
+function applyGiftDelta(c, d, sign) {
+  if (!c || typeof c !== 'object') return;
+  if (d.gold) c.gold = Math.max(0, (Number(c.gold) || 0) + sign * d.gold);
+  if (d.stones) c.stones = Math.max(0, (Number(c.stones) || 0) + sign * d.stones);
+  if (d.shards) {
+    if (!c.rebirth || typeof c.rebirth !== 'object') c.rebirth = { count: 0, shards: 0, perks: {}, best: 0 };
+    c.rebirth.shards = Math.max(0, (Number(c.rebirth.shards) || 0) + sign * d.shards);
+  }
+  if (d.items) {
+    if (!c.items || typeof c.items !== 'object') c.items = {};
+    Object.keys(d.items).forEach((id) => {
+      const v = Math.max(0, (Number(c.items[id]) || 0) + sign * d.items[id]);
+      if (v > 0) c.items[id] = v; else delete c.items[id];
+    });
+  }
+}
+/* 선물 원장: 슬롯별 seq + 증감 기록. 클라이언트 세이브의 v6giftSeq 가 낮으면 누락분을 서버가 다시 적용 */
+function ledgerOf(u, slot) {
+  if (!u.giftLedger || typeof u.giftLedger !== 'object') u.giftLedger = {};
+  const k = String(slot);
+  if (!u.giftLedger[k] || typeof u.giftLedger[k] !== 'object') u.giftLedger[k] = { seq: 0, deltas: [] };
+  return u.giftLedger[k];
+}
+function ledgerPush(u, slot, delta, sign, ref) {
+  const L = ledgerOf(u, slot);
+  L.seq++;
+  const e = { seq: L.seq, sign: sign, at: now(), ref: ref || '' };
+  UGIFT.CURRENCIES.forEach((k) => { if (delta[k]) e[k] = delta[k]; });
+  if (delta.items && Object.keys(delta.items).length) e.items = Object.assign({}, delta.items);
+  L.deltas.push(e);
+  if (L.deltas.length > UGIFT.LEDGER_KEEP) L.deltas = L.deltas.slice(-UGIFT.LEDGER_KEEP);
+  const c = u.chars && u.chars[slot];
+  if (c) { applyGiftDelta(c, e, sign); c.v6giftSeq = L.seq; }
+  return e;
+}
+function giftDailyOf(u) {
+  const day = kstDay();
+  if (!u.giftDaily || typeof u.giftDaily !== 'object' || u.giftDaily.day !== day) u.giftDaily = { day: day, count: 0, gold: 0, stones: 0, shards: 0, items: 0 };
+  return u.giftDaily;
+}
+function giftSummary(g) {
+  const parts = [];
+  if (g.gold) parts.push('골드 ' + g.gold);
+  if (g.stones) parts.push('강화석 ' + g.stones);
+  if (g.shards) parts.push('시간의 파편 ' + g.shards);
+  Object.keys(g.items || {}).forEach((id) => parts.push(id + ' x' + g.items[id]));
+  return parts.join(', ');
 }
 
 /* 스냅샷 20Hz */
@@ -1133,6 +1255,7 @@ function handleMessage(p, msg) {
       wsSend(p, { t: 'rooms', rooms: [...rooms.values()].map(roomSummary) });
       if (lastAnnounce && now() - lastAnnounce.at < ANNOUNCE_REPLAY_MS) wsSend(p, Object.assign({ replay: true }, lastAnnounce));
       if (user.gifts && user.gifts.length) wsSend(p, { t: 'gift', count: user.gifts.length });
+      if (user.mail && user.mail.length) wsSend(p, { t: 'userGift', pending: user.mail.length, replay: true });
       log('WS 접속:', p.name, '(' + user.username + ')', p.id);
       return;
     }
@@ -1619,12 +1742,26 @@ async function api(req, res, url) {
         if (db.guilds[prevGid] && db.guilds[prevGid].members) delete db.guilds[prevGid].members[a.user.username];
       }
     } catch (e) { /* 길드 동기화 실패는 세이브를 막지 않음 */ }
+    /* v2.4: 선물 원장 보정 — 선물 차감/수령 이전 상태로 만들어진 늦은 세이브가 도착하면 누락분을 다시 적용 */
+    let giftAdjust = null;
+    try {
+      if (data === null) { if (a.user.giftLedger) delete a.user.giftLedger[String(slot)]; }
+      else if (a.user.giftLedger && a.user.giftLedger[String(slot)]) {
+        const L = a.user.giftLedger[String(slot)];
+        const inSeq = Number.isInteger(data.v6giftSeq) ? data.v6giftSeq : 0;
+        if (inSeq < L.seq) {
+          giftAdjust = L.deltas.filter((d) => d.seq > inSeq);
+          giftAdjust.forEach((d) => applyGiftDelta(data, d, d.sign));
+          data.v6giftSeq = L.seq;
+        } else if (inSeq > L.seq) data.v6giftSeq = L.seq;
+      }
+    } catch (e) { giftAdjust = null; }
     a.user.chars[slot] = data === null ? null : data;
     a.user.charUpdated[slot] = now();
     if (a.user.nickname !== data.name && data.name) { /* 닉네임은 캐릭터 이름을 따라가지 않음 */ }
     db.stats.saves++;
     saveDb(false, { user: a.user.username });
-    return send(res, 200, { ok: true, slot: slot, savedAt: a.user.charUpdated[slot], size: data ? JSON.stringify(data).length : 0, deleted: data === null });
+    return send(res, 200, { ok: true, slot: slot, savedAt: a.user.charUpdated[slot], size: data ? JSON.stringify(data).length : 0, deleted: data === null, giftSeq: data ? (data.v6giftSeq || 0) : 0, giftAdjust: giftAdjust && giftAdjust.length ? giftAdjust : undefined });
   }
 
   if (seg === '/api/load' && req.method === 'GET') {
@@ -1773,12 +1910,91 @@ async function api(req, res, url) {
   if (seg === '/api/gifts' && req.method === 'GET') {
     const a = authUser(req, null);
     if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
-    return send(res, 200, { ok: true, gifts: a.user.gifts || [] });
+    return send(res, 200, { ok: true, gifts: a.user.gifts || [], mail: a.user.mail || [], sent: (a.user.giftSent || []).slice(-20), limits: { minLevel: UGIFT.MIN_LEVEL, dailyCount: UGIFT.DAILY_COUNT, daily: UGIFT.DAILY, perGift: UGIFT.PER_GIFT, items: UGIFT.ITEMS }, today: giftDailyOf(a.user) });
+  }
+  /* v2.4 유저 간 선물 보내기 — 서버 권위: 저장된 보내는 캐릭터 세이브에서 차감 → 받는 계정 선물함(DB) */
+  if (seg === '/api/gifts/send' && req.method === 'POST') {
+    const body = await readBody(req);
+    const a = authUser(req, body);
+    if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    const me = a.user;
+    if (!rateLimit(me.username, 'ugiftTry', Math.max(60, UGIFT.PER_MIN * 10), 60000)) return send(res, 429, { ok: false, error: 'too_many_requests', msg: '요청이 너무 많습니다. 잠시 후 다시 시도하세요.' });
+    const recent = (giftTimes.get(me.username) || []).filter((t) => now() - t < 60000);
+    if (recent.length >= UGIFT.PER_MIN) return send(res, 429, { ok: false, error: 'too_many_requests', msg: '선물을 너무 자주 보내고 있습니다. 잠시 후 다시 시도하세요.' });
+    const found = findRecipient(body.to);
+    if (found.error) return send(res, found.error === 'unknown_recipient' ? 404 : 400, { ok: false, error: found.error, msg: found.msg });
+    const target = found.user;
+    if (target.username === me.username) return send(res, 400, { ok: false, error: 'self_gift', msg: '자기 자신에게는 선물할 수 없습니다.' });
+    const parsed = parseUserGift(body);
+    if (parsed.error) return send(res, 400, { ok: false, error: parsed.error, msg: parsed.msg });
+    const g = parsed.gift;
+    const slot = clamp(parseInt(body.slot, 10) || 0, 0, 2);
+    const ch = me.chars && me.chars[slot];
+    if (!ch || typeof ch !== 'object') return send(res, 400, { ok: false, error: 'no_character', msg: '선물을 보낼 캐릭터 세이브가 없습니다.' });
+    if ((parseInt(ch.level, 10) || 1) < UGIFT.MIN_LEVEL) return send(res, 403, { ok: false, error: 'level_too_low', msg: 'Lv.' + UGIFT.MIN_LEVEL + ' 이상 캐릭터만 선물할 수 있습니다.' });
+    /* 보유량 검증 (서버에 저장된 세이브 기준) */
+    for (const k of UGIFT.CURRENCIES) {
+      if (g[k] && g[k] > charBalance(ch, k)) return send(res, 400, { ok: false, error: 'insufficient', field: k, msg: '보유량이 부족합니다: ' + k + ' (' + charBalance(ch, k) + ')' });
+    }
+    for (const id of Object.keys(g.items)) {
+      const have = Math.floor(Number(ch.items && ch.items[id]) || 0);
+      if (g.items[id] > have) return send(res, 400, { ok: false, error: 'insufficient', field: id, msg: '아이템이 부족합니다: ' + id + ' (' + have + ')' });
+    }
+    /* 일일 한도 */
+    const dly = giftDailyOf(me);
+    if (dly.count + 1 > UGIFT.DAILY_COUNT) return send(res, 429, { ok: false, error: 'daily_limit', msg: '오늘 보낼 수 있는 선물 횟수(' + UGIFT.DAILY_COUNT + '회)를 모두 사용했습니다.' });
+    const itemsN = giftItemsTotal(g);
+    for (const k of UGIFT.CURRENCIES) if (g[k] && dly[k] + g[k] > UGIFT.DAILY[k]) return send(res, 429, { ok: false, error: 'daily_limit', field: k, msg: '오늘 보낼 수 있는 ' + k + ' 한도(' + UGIFT.DAILY[k] + ')를 넘습니다.' });
+    if (itemsN && dly.items + itemsN > UGIFT.DAILY.items) return send(res, 429, { ok: false, error: 'daily_limit', field: 'items', msg: '오늘 보낼 수 있는 아이템 한도(' + UGIFT.DAILY.items + ')를 넘습니다.' });
+    if (!Array.isArray(target.mail)) target.mail = [];
+    if (target.mail.length >= UGIFT.MAILBOX) return send(res, 409, { ok: false, error: 'mailbox_full', msg: '받는 사람의 선물함이 가득 찼습니다.' });
+    /* 차감 → 원장 기록 → 선물함 적재 */
+    const gid = 'u' + now().toString(36) + crypto.randomBytes(4).toString('hex');
+    const led = ledgerPush(me, slot, g, -1, 'send:' + gid);
+    const gift = { id: gid, kind: 'user', at: now(), from: me.nickname || me.username, fromUser: me.username, fromChar: String(ch.name || '').replace(/[\u0000-\u001f<>]/g, '').slice(0, 16), msg: String(body.msg || '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, 60) };
+    UGIFT.CURRENCIES.forEach((k) => { if (g[k]) gift[k] = g[k]; });
+    if (itemsN) gift.items = Object.assign({}, g.items);
+    target.mail.push(gift);
+    dly.count++; UGIFT.CURRENCIES.forEach((k) => { dly[k] += g[k] || 0; }); dly.items += itemsN;
+    if (!Array.isArray(me.giftSent)) me.giftSent = [];
+    me.giftSent.push({ id: gid, at: gift.at, to: target.username, toNick: target.nickname || target.username, gold: gift.gold, stones: gift.stones, shards: gift.shards, items: gift.items });
+    if (me.giftSent.length > 50) me.giftSent = me.giftSent.slice(-50);
+    if (me.charUpdated) me.charUpdated[slot] = now();
+    recent.push(now()); giftTimes.set(me.username, recent);
+    saveDb(false, { user: me.username });
+    saveDb(false, { user: target.username });
+    let live = 0;
+    clientsOf(target.username).forEach((c) => { if (c.ws && c.ws.readyState === 1) { wsSend(c, { t: 'userGift', gift: gift, pending: target.mail.length }); live++; } });
+    log('유저 선물:', me.username, '→', target.username, giftSummary(gift), '실시간', live);
+    return send(res, 200, {
+      ok: true, gift: gift, to: { username: target.username, nickname: target.nickname || target.username }, live: live, pending: target.mail.length,
+      seq: led.seq, delta: led, balance: { gold: charBalance(ch, 'gold'), stones: charBalance(ch, 'stones'), shards: charBalance(ch, 'shards'), items: Object.keys(g.items).reduce((o, id) => { o[id] = Math.floor(Number(ch.items && ch.items[id]) || 0); return o; }, {}) },
+      today: dly
+    });
   }
   if (seg === '/api/gifts/claim' && req.method === 'POST') {
     const body = await readBody(req);
     const a = authUser(req, body);
     if (!a) return send(res, 401, { ok: false, error: 'unauthorized', msg: '로그인이 필요합니다.' });
+    /* v2.4 유저 선물함 수령: { mail: true, mailIds?: [...], slot } — 저장된 세이브에 지급 + 원장 기록 */
+    if (body.mail === true || Array.isArray(body.mailIds)) {
+      const u = a.user;
+      const box = Array.isArray(u.mail) ? u.mail : [];
+      const want = Array.isArray(body.mailIds) ? body.mailIds.map(String).slice(0, 100) : null;
+      const slot = clamp(parseInt(body.slot, 10) || 0, 0, 2);
+      if (!u.chars || !u.chars[slot]) return send(res, 400, { ok: false, error: 'no_character', msg: '선물을 받을 캐릭터 세이브가 없습니다.' });
+      const take = box.filter((g) => !want || want.indexOf(g.id) >= 0);
+      if (want && !take.length) return send(res, 409, { ok: false, error: 'already_claimed', msg: '이미 받았거나 없는 선물입니다.', left: box.length });
+      u.mail = box.filter((g) => take.indexOf(g) < 0);
+      const sum = { items: {} };
+      take.forEach((g) => {
+        UGIFT.CURRENCIES.forEach((k) => { if (isPosInt(g[k])) sum[k] = (sum[k] || 0) + g[k]; });
+        Object.keys(g.items || {}).forEach((id) => { if (UGIFT.ITEMS.indexOf(id) >= 0 && isPosInt(g.items[id])) sum.items[id] = (sum.items[id] || 0) + g.items[id]; });
+      });
+      let led = null;
+      if (take.length) { led = ledgerPush(u, slot, sum, 1, 'claim:' + take.map((g) => g.id).join(',').slice(0, 200)); if (u.charUpdated) u.charUpdated[slot] = now(); saveDb(false, { user: u.username }); }
+      return send(res, 200, { ok: true, mail: take, left: u.mail.length, seq: led ? led.seq : ledgerOf(u, slot).seq, delta: led });
+    }
     const list = a.user.gifts || [];
     const want = Array.isArray(body.ids) ? body.ids.map(String) : null;
     const claimed = list.filter((g) => !want || want.indexOf(g.id) >= 0);
@@ -1924,7 +2140,7 @@ h1{color:#f5c451;font-size:22px}code{background:#131b2b;padding:2px 6px;border-r
 프론트엔드(<code>chrono-club-rpg</code>)를 같은 서버에 두면 <code>/</code> 에서 게임이 열립니다.<br>
 현재 정적 파일 루트: <code>${ROOTS.join(', ') || '(없음)'}</code></p>
 <h3>API</h3>
-<p><code>GET /health</code> · <code>POST /api/register</code> · <code>POST /api/login</code> · <code>POST /api/save</code> · <code>GET /api/load</code> · <code>GET /api/gifts</code> · <code>POST /api/gifts/claim</code> · <code>GET /api/admin/users</code> · <code>POST /api/admin/reset-password</code> · <code>POST /api/admin/broadcast</code> · <code>POST /api/admin/gift</code> · <code>POST /api/admin/kick</code> · <code>POST /api/admin/delete-user</code> · <code>POST /api/admin/sync</code> · <code>POST /api/auth/change-password</code> · <code>GET /api/guilds?id=</code> · <code>GET /api/guilds/members?id=</code> · <code>WS /ws</code> (party*)</p>
+<p><code>GET /health</code> · <code>POST /api/register</code> · <code>POST /api/login</code> · <code>POST /api/save</code> · <code>GET /api/load</code> · <code>GET /api/gifts</code> · <code>POST /api/gifts/claim</code> · <code>POST /api/gifts/send</code> · <code>GET /api/admin/users</code> · <code>POST /api/admin/reset-password</code> · <code>POST /api/admin/broadcast</code> · <code>POST /api/admin/gift</code> · <code>POST /api/admin/kick</code> · <code>POST /api/admin/delete-user</code> · <code>POST /api/admin/sync</code> · <code>POST /api/auth/change-password</code> · <code>GET /api/guilds?id=</code> · <code>GET /api/guilds/members?id=</code> · <code>WS /ws</code> (party*)</p>
 <h3>열린 방</h3><ul>${roomsList}</ul>
 <p style="color:#7d8aa8;font-size:12px">프론트에서 <code>SERVER_URL</code> 을 이 주소로 설정하면 연결됩니다.<br>
 기본 관리자: <code>admin / admin1234!!</code> · 임시 비밀번호 규칙: <code>&lt;아이디&gt;1234!!</code></p>

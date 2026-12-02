@@ -7,7 +7,7 @@ const t = T(), ok = t.ok;
 (async () => {
   const srv = await startServer(3311);
   const h = (await srv.api('/health')).data;
-  ok(h.version === '2.3.0', '/health version 2.3.0', h.version);
+  ok(h.version === '2.4.0', '/health version 2.4.0', h.version);
   const toks = {};
   for (const u of ['pa', 'pb', 'pc', 'pd', 'pe']) {
     const r = await srv.api('/api/register', { username: u + 'user', passwordHash: sha('pw1234'), nickname: u.toUpperCase() });

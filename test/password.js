@@ -9,7 +9,7 @@ const t = T(), ok = t.ok;
   /* 디바운스 60초 → 즉시 동기화가 없으면 원격 save 가 일어나지 않는 조건 */
   const srv = await startServer(3312, { DB_SYNC_URL: gas.url });
   const h = (await srv.api('/health')).data;
-  ok(h.version === '2.3.0' && h.syncEnabled === true && h.syncTimeout === 12000 && h.initialSyncFailed === false, '/health 2.3.0 · 원격 동기화 ON · syncTimeout 12000', JSON.stringify([h.version, h.syncSource]));
+  ok(h.version === '2.4.0' && h.syncEnabled === true && h.syncTimeout === 12000 && h.initialSyncFailed === false, '/health 2.4.0 · 원격 동기화 ON · syncTimeout 12000', JSON.stringify([h.version, h.syncSource]));
 
   const reg = await srv.api('/api/register', { username: 'pwuser', passwordHash: sha('oldpass1'), nickname: '비번' });
   ok(reg.status === 201, '가입');

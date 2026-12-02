@@ -1,4 +1,21 @@
-# 크로노 RPG 서버 v2.3.0 (v5)
+# 크로노 RPG 서버 v2.4.0 (v6)
+
+> v2.4.0: **유저 간 선물**(`POST /api/gifts/send` · `GET /api/gifts` 의 `mail` · `POST /api/gifts/claim {mail:true}`), 서버 권위 차감/지급 + 선물 원장(`giftLedger`), WS `userGift` 실시간 통보. `/health` version `2.4.0`. `DB_SYNC_TIMEOUT=12000` · `initialSyncFailed` 가드 · 기존 DB/세이브(신규 필드 없음) 호환 그대로.
+
+### v2.4 유저 선물 API · WS
+
+| 종류 | 내용 |
+| --- | --- |
+| `POST /api/gifts/send` | Bearer + `{ slot, to, gold?, stones?, shards?, items?:{id:n}, msg? }`. `to` = 아이디(대소문자 무시) → 계정 닉네임 → 캐릭터 이름 순으로 조회. **서버에 저장된 보내는 캐릭터 세이브(`chars[slot]`) 기준**으로 보유량 검증 후 그 세이브에서 차감 → 받는 계정 `users[].mail` 에 적재 → `saveDb`(로컬 + DB_SYNC 원격, 다른 쓰기와 동일) → 받는 사람이 WS 접속 중이면 `userGift {gift, pending}` 전송. 응답 `{gift, to, live, pending, seq, delta, balance, today}` |
+| 검증 · 어뷰징 | 수량은 **1 이상의 정수 number** 만(음수 · 0 · 소수 · `NaN` · 문자열 · `Infinity` → 400 `bad_amount`/`empty_gift`), 1회 상한(골드 2천만 · 강화석 1만 · 파편 1천 · 아이템 200개 · 10종, 초과 400 `over_limit`), 보유량 초과 400 `insufficient{field}`, 선물 가능 아이템 22종 외 400 `unknown_item`(예: `seed_world`), 자기 자신 400 `self_gift`, 미존재 404 `unknown_recipient`, 동명 닉네임 400 `ambiguous_recipient`, 빈 슬롯 400 `no_character`, Lv.5 미만 403 `level_too_low`, 1분 6회 성공 / 60회 시도 초과 429 `too_many_requests`, 하루 20회 · 골드 5천만 · 강화석 2만 · 파편 2천 · 아이템 300 초과 429 `daily_limit`(KST 자정 초기화), 받는 선물함 100건 409 `mailbox_full` |
+| `GET /api/gifts` | 기존 `gifts`(운영자 선물) + `mail`(유저 선물함) · `sent`(최근 보낸 20) · `limits` · `today`(오늘 집계) |
+| `POST /api/gifts/claim` | `{ mail:true, mailIds?:[...], slot }` → 선택(또는 전체) 수령, **저장된 받는 캐릭터 세이브에 지급** + 원장 기록. 이미 받은/없는 id 만 요청하면 409 `already_claimed` (동시 요청도 1회만 성공). `mail` 없이 호출하면 기존 운영자 선물 수령 동작 그대로 |
+| 선물 원장 `users[].giftLedger[slot] = {seq, deltas}` | 차감/지급마다 seq++ 하고 세이브에 `v6giftSeq` 기록. 이후 `/api/save` 로 들어온 세이브의 `v6giftSeq` 가 더 작으면(선물 이전 상태로 만든 늦은 세이브) 누락된 증감을 서버가 다시 적용해 저장하고 `giftAdjust` 로 돌려준다 → 차감이 되돌아가거나 이중 지급되지 않음. `v6giftSeq` 없는 구 세이브는 원장이 없으면 그대로 저장 |
+| WS `userGift` | 실시간 `{t:'userGift', gift, pending}` · 인증(`auth`) 직후 대기 선물이 있으면 `{t:'userGift', pending, replay:true}` |
+| `/api/me` | `pendingMail` 추가 |
+| 환경변수 | `GIFT_MIN_LEVEL`(5) · `GIFT_PER_MIN`(6) · `GIFT_DAILY_COUNT`(20) |
+
+테스트: `npm run test:gift`(52 · 서버 2개 + mock GAS) — 위 검증 전부 · 실시간 WS · 오프라인 선물함 · 재기동 후 유지 · DB_SYNC 반영 · 원장 보정 · 동시 수령
 
 > v2.3.0: 유저 파티(WS `party*`, 서버 권위 보너스), 비밀번호 변경 API(`/api/auth/change-password`), 길드별 실제 가입 멤버 목록(`/api/guilds?id=`, `/api/guilds/members`), WS 레벨 상한 9999(레벨 한계 해제). `DB_SYNC_TIMEOUT=12000` · `initialSyncFailed` 가드 · 기존 DB/세이브 호환 그대로.
 
@@ -17,7 +34,7 @@
 | `GET /api/guilds?id=<gid>` · `GET /api/guilds/members?id=` | `{guild, members:[{username,nickname,accountNick,level,jobId,role,roleName,contribution,online,map,joinedAt,lastLogin}], count, online}` — 길드장→접속 중→기여도 순 |
 | 길드 멤버십 | 계정 `users[].guild {id,role,joinedAt,contrib}` + 유저 길드 `guilds[].members` + (구 세이브) 캐릭터 세이브 `guild.id` 통합. join/leave/등록/세이브(`data.guild` 변화)로 서버가 갱신 · NPC 길드 가입도 기록 · 목록 `members` 수 = 실제 인원 |
 
-테스트: `npm run smoke` · `npm run test:sync`(36) · `npm run test:pvp`(48) · `npm run test:party`(26) · `npm run test:password`(23) · `npm run test:guildmembers`(20) · `npm test`(전체)
+테스트: `npm run smoke` · `npm run test:sync`(36) · `npm run test:pvp`(48) · `npm run test:party`(26) · `npm run test:password`(23) · `npm run test:guildmembers`(20) · `npm run test:gift`(52, v2.4) · `npm test`(전체)
 
 > v2.2.0: 실시간 PvP(결투장 방 `mode:'pvp'`, 서버 권위 판정), 클랜 검색/등록 API, PvP 전적·랭킹, 다이아 선물. 기존 DB·세이브 그대로 호환.
 
@@ -220,6 +237,9 @@ curl -s -X POST https://<서버>/api/admin/reset-password \
 | GET | `/api/load?slot=N` | Bearer | 슬롯 1개 로드 · `?slot=all`/생략 시 3슬롯 전부 |
 | GET | `/api/admin/users` | Bearer(admin) | 전체 유저 + 슬롯·접속·방 상태 |
 | POST | `/api/admin/reset-password` | Bearer(admin) | `{ username, newPassword? }` — 생략 시 `<아이디>1234!!` |
+| POST | `/api/gifts/send` | Bearer | v2.4 유저 선물 보내기 (위 표 참고) |
+| GET | `/api/gifts` | Bearer | 운영자 선물 `gifts` + 유저 선물함 `mail` |
+| POST | `/api/gifts/claim` | Bearer | `{mail:true, mailIds?, slot}` 유저 선물 수령 · `{ids?}` 운영자 선물 수령 |
 
 에러는 `{ ok:false, error:'code', msg:'사람이 읽는 메시지' }`.
 인증 실패 401 · 권한 403 · 중복 409 · 레이트리밋 429.
@@ -266,6 +286,7 @@ JSON 텍스트 메시지. 스냅샷 **20Hz**. 한 방 최대 **8명**.
 ```bash
 npm start                 # 또는 DATA_DIR=... PORT=... node server.js
 node test/smoke.js        # WS 방 생성/입장/스냅샷/보스HP/채팅/이모지/몬스터 프로토콜 19항목
+node test/gift.js         # v2.4 유저 선물 52항목 (자체 임시 서버 기동)
 ```
 
 프론트엔드 2클라이언트 E2E 결과는 `../verification/chrono-rpg-v2/` 참고.
